@@ -3767,3 +3767,358 @@ function ipWrapModalOpen() {
 }
 
 ipWrapModalOpen();
+
+// ── Edge-TTS 显式回退开关（T13d2b）───────────────────────────────────────────
+//
+// 背景：pipeline/project_runner.py 在克隆 Provider 失败时会原样上抛
+// VoiceCloneError（绝不静默回退 Edge-TTS），要求用户显式改用 edge_tts 后
+// 重新提交。这里的复选框就是这个「显式」动作的唯一入口。
+//
+// 硬约束（本段存在的全部理由）：
+// * 渲染 plan 提交的 voice_provider 仅当用户显式勾选本复选框时才允许为
+//   'edge_tts'；
+// * 未勾选（默认）时一律使用档案中实际克隆成功的 provider；克隆未成功时宁可
+//   留空交由后端明确报错，也绝不静默提交 'edge_tts'；
+// * 复选框状态变化即 toast + 文案提示其「临时性质」。
+//
+// 无侵入：T13c 的 piRenderSubmit / T13b 的 piCollectPlanOptions 函数体一行
+// 未改 —— 统一用「包装（wrap）挂尾钩子」在提交前对 payload 做后置校正。
+
+/** Edge-TTS 显式回退状态。 */
+const piEdgeTtsState = {
+  // 用户是否已手动交互过复选框（决定提示语气）。
+  touched: false,
+};
+
+/** 复选框 / 提示文案的 DOM id。 */
+const PI_EDGE_TTS_TOGGLE_ID = 'pi-edge-tts-fallback';
+const PI_EDGE_TTS_HINT_ID = 'pi-edge-tts-hint';
+const PI_EDGE_TTS_CLONE_HINT_ID = 'ip-profile-clone-edge-hint';
+
+/** 复选框文案：同时表达「克隆失败」+「临时」两重语义。 */
+const PI_EDGE_TTS_TOGGLE_LABEL = '克隆失败？临时用 Edge-TTS 试跑';
+
+/** Edge-TTS 的 provider 名（必须由用户显式勾选才允许提交）。 */
+const PI_EDGE_TTS_PROVIDER = 'edge_tts';
+
+/** 读取 #pi-profile-select 当前选中的档案对象（找不到返回 null）。 */
+function piEdgeTtsSelectedProfile() {
+  const profileId = (typeof piSelectedProfileId === 'function') ? piSelectedProfileId() : '';
+  const profiles = Array.isArray(piState.profiles) ? piState.profiles : [];
+  if (!profileId) return null;
+  const hit = profiles.find((item) => piText(item && item.id).trim() === profileId);
+  return hit && typeof hit === 'object' ? hit : null;
+}
+
+/**
+ * 取档案中「实际克隆成功的 provider」。
+ * 判定顺序：profile.voice_provider → profile.voiceProvider；
+ * 只有 voice_id 而 provider 不明时返回空串 —— 绝不能把「provider 未知」说成
+ * Edge-TTS，那会退化成静默回退。
+ * @param {object|null} profile
+ * @returns {string} provider 名；空串表示拿不到真实 provider。
+ */
+function piEdgeTtsProfileProvider(profile) {
+  if (!profile || typeof profile !== 'object') return '';
+  const explicit = piText(profile.voice_provider).trim()
+    || piText(profile.voiceProvider).trim();
+  return explicit ? explicit.toLowerCase() : '';
+}
+
+/** 复选框是否被用户显式勾选。 */
+function piEdgeTtsExplicitlyChecked() {
+  const box = document.getElementById(PI_EDGE_TTS_TOGGLE_ID);
+  return Boolean(box && box.checked);
+}
+
+/**
+ * 解析本次提交应使用的 voice_provider（本任务的核心约束）。
+ * @returns {string} 非空 provider 名；空串表示「不应提交 voice_provider 字段」。
+ */
+function piEdgeTtsResolveProvider() {
+  // ① 显式勾选 → 唯一允许产出 edge_tts 的分支。
+  if (piEdgeTtsExplicitlyChecked()) return PI_EDGE_TTS_PROVIDER;
+  // ② 未勾选 → 一律用档案中实际克隆成功的 provider（可能为空）。
+  const real = piEdgeTtsProfileProvider(piEdgeTtsSelectedProfile());
+  if (!real || real === PI_EDGE_TTS_PROVIDER) return '';
+  return real;
+}
+
+/** 提示文案：说明当前状态与「临时性质」。 */
+function piEdgeTtsHintText() {
+  if (piEdgeTtsExplicitlyChecked()) {
+    return '⚠ 已勾选：本次提交会临时改用 Edge-TTS 系统音色（不会使用你的克隆声纹），仅用于试跑；克隆恢复后请取消勾选。';
+  }
+  const real = piEdgeTtsProfileProvider(piEdgeTtsSelectedProfile());
+  if (real && real !== PI_EDGE_TTS_PROVIDER) {
+    return `当前使用档案实际克隆成功的声纹（${real}）；克隆失败时可临时勾选上面的复选框用 Edge-TTS 试跑。`;
+  }
+  return '当前档案还没有克隆成功的声纹：请先在 IP 档案里克隆声纹，或勾选上面的复选框临时用 Edge-TTS 试跑。';
+}
+
+/** 刷新提示文案（复选框状态变化 / 档案切换后调用）。 */
+function piEdgeTtsSyncHint() {
+  const hint = document.getElementById(PI_EDGE_TTS_HINT_ID);
+  if (hint) hint.textContent = piEdgeTtsHintText();
+  const box = document.getElementById(PI_EDGE_TTS_TOGGLE_ID);
+  const wrap = box ? box.closest('.pi-edge-tts-wrap') : null;
+  if (wrap) wrap.classList.toggle('is-armed', piEdgeTtsExplicitlyChecked());
+}
+
+/**
+ * 惰性创建渲染选项区的 Edge-TTS 复选框 + 提示文案 + 克隆按钮旁说明。
+ * index.html 未预置这些节点且本任务不允许改它，所以按需插入（幂等）。
+ * @returns {{box: (HTMLElement|null), hint: (HTMLElement|null)}}
+ */
+function piEdgeTtsEnsureToggle() {
+  let box = document.getElementById(PI_EDGE_TTS_TOGGLE_ID);
+  let hint = document.getElementById(PI_EDGE_TTS_HINT_ID);
+
+  if (!box) {
+    const host = document.querySelector('#pi-step-render .pi-render-options')
+      || document.getElementById('pi-step-render');
+    if (host) {
+      const wrap = document.createElement('div');
+      wrap.className = 'pi-edge-tts-wrap';
+
+      const label = document.createElement('label');
+      label.className = 'toggle-inline pi-toggle pi-edge-tts-toggle';
+      label.setAttribute('for', PI_EDGE_TTS_TOGGLE_ID);
+
+      box = document.createElement('input');
+      box.type = 'checkbox';
+      box.id = PI_EDGE_TTS_TOGGLE_ID;
+      // 默认不勾选：未显式勾选时任何路径都不允许提交 edge_tts。
+      box.checked = false;
+      label.appendChild(box);
+
+      const text = document.createElement('span');
+      text.textContent = PI_EDGE_TTS_TOGGLE_LABEL;
+      label.appendChild(text);
+      wrap.appendChild(label);
+
+      hint = document.createElement('div');
+      hint.id = PI_EDGE_TTS_HINT_ID;
+      hint.className = 'muted-sm pi-edge-tts-hint';
+      wrap.appendChild(hint);
+
+      // 插到「渲染成片」主按钮之前：选项区里先勾选项、再点提交。
+      const startBtn = document.getElementById('pi-start-render');
+      if (startBtn && startBtn.parentElement === host) {
+        startBtn.insertAdjacentElement('beforebegin', wrap);
+      } else {
+        host.appendChild(wrap);
+      }
+
+      box.addEventListener('change', () => {
+        piEdgeTtsState.touched = true;
+        piEdgeTtsSyncHint();
+        if (box.checked) {
+          showToast('已启用 Edge-TTS 临时试跑：本次提交会用系统音色，不是你的克隆声纹', 'info');
+        } else {
+          const real = piEdgeTtsProfileProvider(piEdgeTtsSelectedProfile());
+          showToast(
+            `已关闭 Edge-TTS 临时试跑：恢复使用档案实际克隆的声纹（${real || '未克隆成功，提交会被后端明确拦截'}）`,
+            'info',
+          );
+        }
+      });
+    }
+  }
+
+  // 克隆按钮旁的说明文案（克隆失败 → 可去步骤 3 勾 Edge-TTS 临时试跑）。
+  if (!document.getElementById(PI_EDGE_TTS_CLONE_HINT_ID)) {
+    const cloneBtn = document.getElementById('ip-profile-clone-voice');
+    const cloneHost = cloneBtn && cloneBtn.parentElement ? cloneBtn.parentElement : null;
+    if (cloneHost) {
+      const line = document.createElement('div');
+      line.id = PI_EDGE_TTS_CLONE_HINT_ID;
+      line.className = 'muted-sm pi-edge-tts-clone-hint';
+      line.textContent = '克隆失败？到步骤 3「渲染成片」勾选「克隆失败？临时用 Edge-TTS 试跑」即可临时用系统音色试跑（不会覆盖你的克隆声纹）。';
+      if (cloneBtn && cloneBtn.parentElement === cloneHost) {
+        cloneBtn.insertAdjacentElement('afterend', line);
+      } else {
+        cloneHost.appendChild(line);
+      }
+    }
+  }
+
+  piEdgeTtsSyncHint();
+  return { box, hint };
+}
+
+/**
+ * 后置校正 payload：把 voice_provider 收敛到「仅显式勾选才允许 edge_tts」。
+ * 就地修改并返回同一对象（便于透传）。
+ * @param {object} payload 即将 POST 的请求体
+ * @returns {object} 校正后的 payload
+ */
+function piEdgeTtsCorrectPayload(payload) {
+  const body = payload && typeof payload === 'object' ? payload : {};
+  const resolved = piEdgeTtsResolveProvider();
+
+  // options.voice_provider（/api/projects/plan 的字段）
+  if (body.options && typeof body.options === 'object') {
+    if (resolved) {
+      body.options.voice_provider = resolved;
+    } else {
+      // 未勾选且拿不到真实 provider：删掉字段，交给后端明确报错（不静默 edge_tts）。
+      delete body.options.voice_provider;
+    }
+  }
+
+  // plan.audio.voiceProvider / voice_provider（/api/projects/render 的字段）
+  const audio = body.plan && typeof body.plan === 'object' ? body.plan.audio : null;
+  if (audio && typeof audio === 'object') {
+    if (resolved) {
+      audio.voiceProvider = resolved;
+      if ('voice_provider' in audio) audio.voice_provider = resolved;
+    } else {
+      // 未勾选时清除 audio 上的 edge_tts，避免「没勾也照样用系统音色」。
+      const current = piText(audio.voiceProvider).trim().toLowerCase()
+        || piText(audio.voice_provider).trim().toLowerCase();
+      if (current === PI_EDGE_TTS_PROVIDER) {
+        delete audio.voiceProvider;
+        delete audio.voice_provider;
+      }
+    }
+  }
+
+  return body;
+}
+
+/**
+ * 包装提交入口挂尾钩子，在真正发请求前校正 payload。
+ * * piCollectPlanOptions（步骤 2 plan 提交）：返回前校正 voice_provider；
+ * * api 层：只针对 /api/projects/plan 与 /api/projects/render 两个 body 做
+ *   校正，避免影响其他接口。
+ */
+function piEdgeTtsWrapSubmitters() {
+  if (piEdgeTtsWrapSubmitters._bound) return;
+  piEdgeTtsWrapSubmitters._bound = true;
+
+  // ① piCollectPlanOptions：返回值是最轻的切入点（不改函数体）。
+  if (typeof piCollectPlanOptions === 'function') {
+    const originalCollect = piCollectPlanOptions;
+    piCollectPlanOptions = function wrappedPiCollectPlanOptions(...args) {
+      const options = originalCollect.apply(this, args);
+      if (options && typeof options === 'object') {
+        piEdgeTtsCorrectPayload({ options });
+      }
+      return options;
+    };
+  }
+
+  // ② api()：对 /api/projects/plan 与 /api/projects/render 的 body 做后置校正
+  //    （piRenderSubmit 内部构造 payload 后直接调用 api，不便于插入其函数体）。
+  if (typeof api === 'function' && !api.__piEdgeTtsWrapped) {
+    const originalApi = api;
+    const wrappedApi = function wrappedPiEdgeTtsApi(url, options = {}) {
+      const target = piText(url);
+      const isTarget = target.startsWith('/api/projects/plan')
+        || target.startsWith('/api/projects/render');
+      if (isTarget && options && typeof options.body === 'string') {
+        try {
+          const body = JSON.parse(options.body);
+          if (body && typeof body === 'object') {
+            piEdgeTtsCorrectPayload(body);
+            options = { ...options, body: JSON.stringify(body) };
+          }
+        } catch (err) {
+          // body 不是合法 JSON：原样提交，由后端明确报错（不吞错）。
+        }
+      }
+      return originalApi(url, options);
+    };
+    wrappedApi.__piEdgeTtsWrapped = true;
+    api = wrappedApi;
+  }
+}
+
+/** 绑定：惰性建节点 + 包提交入口 + 档案切换刷新提示（幂等）。 */
+function bindProjectIpEdgeTtsFallback() {
+  if (bindProjectIpEdgeTtsFallback._bound) return;
+  bindProjectIpEdgeTtsFallback._bound = true;
+  piEdgeTtsEnsureToggle();
+  piEdgeTtsWrapSubmitters();
+
+  // 档案切换 → 提示文案与提交 provider 都要跟着变（同样用包装挂尾钩子）。
+  if (typeof piLoadProfiles === 'function') {
+    const originalLoadProfiles = piLoadProfiles;
+    piLoadProfiles = async function wrappedPiLoadProfiles(...args) {
+      const result = await originalLoadProfiles.apply(this, args);
+      piEdgeTtsSyncHint();
+      return result;
+    };
+  }
+  const select = document.getElementById('pi-profile-select');
+  if (select) select.addEventListener('change', () => piEdgeTtsSyncHint());
+}
+
+bindProjectIpEdgeTtsFallback();
+
+/**
+ * 提交前的硬门禁：未勾选 Edge-TTS 且档案没有「实际克隆成功的 provider」时，
+ * 必须**阻断提交**并给出可执行提示。
+ *
+ * 为什么不能用「删掉 voice_provider 字段」来阻断：
+ * ``pipeline/project_director._normalize_options`` 里
+ * ``_text(opts.get("voice_provider")) or DEFAULT_VOICE_PROVIDER``，而
+ * ``DEFAULT_VOICE_PROVIDER = "edge_tts"`` —— 删字段等于静默回退 Edge-TTS，
+ * 正是本任务明令禁止的「静默降级」。
+ * @returns {{ok: boolean, reason: string, real: string}}
+ */
+function piEdgeTtsCheckSubmittable() {
+  const real = piEdgeTtsProfileProvider(piEdgeTtsSelectedProfile());
+  const resolved = piEdgeTtsResolveProvider();
+  if (resolved) return { ok: true, reason: '', real };
+  const reason = real && real !== PI_EDGE_TTS_PROVIDER
+    ? ''
+    : '当前 IP 档案还没有克隆成功的声纹：请先在「IP 档案管理」里克隆声纹；'
+      + '若只想先试跑，请勾选步骤 3 的「克隆失败？临时用 Edge-TTS 试跑」再提交。';
+  return { ok: false, reason, real };
+}
+
+/** 阻断提交：toast + 失败诊断区，文案可直接照做。 */
+function piEdgeTtsBlockSubmit(reason) {
+  const message = reason || '未勾选 Edge-TTS 临时试跑，且档案没有克隆成功的声纹，已阻止提交';
+  showToast(message, 'error');
+  if (typeof piSetPlanStatus === 'function') piSetPlanStatus(message, 'error');
+  if (typeof piRenderShowFailure === 'function') {
+    piRenderShowFailure({
+      error: { stage: '提交渲染', message, log_tail: '' },
+    });
+  }
+  piEdgeTtsSyncHint();
+}
+
+// 用包装把「阻断提交」挂到两个真实出口上（不改 T13b / T13c 函数体）。
+function piEdgeTtsApplySubmitGuard() {
+  if (piEdgeTtsApplySubmitGuard._bound) return;
+  piEdgeTtsApplySubmitGuard._bound = true;
+
+  // ① api 层：/api/projects/plan 与 /api/projects/render 未通过门禁一律不发出。
+  if (typeof api === 'function' && !api.__piEdgeTtsGuarded) {
+    const inner = api;
+    const guarded = async function guardedPiEdgeTtsApi(url, options = {}) {
+      const target = piText(url);
+      const isTarget = target.startsWith('/api/projects/plan')
+        || target.startsWith('/api/projects/render');
+      if (isTarget) {
+        const verdict = piEdgeTtsCheckSubmittable();
+        if (!verdict.ok) {
+          piEdgeTtsBlockSubmit(verdict.reason);
+          // 抛出带可执行中文文案的错误：既有 catch 分支会原样展示，不假成功。
+          const err = new Error(verdict.reason);
+          err.code = 'VOICE_PROVIDER_MISSING';
+          throw err;
+        }
+      }
+      return inner(url, options);
+    };
+    guarded.__piEdgeTtsGuarded = true;
+    api = guarded;
+  }
+}
+
+piEdgeTtsApplySubmitGuard();
