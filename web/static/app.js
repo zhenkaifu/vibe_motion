@@ -4853,3 +4853,298 @@ function piEdgeTtsApplySubmitGuard() {
 }
 
 piEdgeTtsApplySubmitGuard();
+
+// ── 云端声纹 Key 配置状态展示（T16b-1）───────────────────────────────────────
+//
+// 位置：IP 声纹库弹窗（T13d1a 交付的 #ip-profile-modal 渲染体）内的追加区块。
+//
+// 硬约束：
+// * Key 配置状态只通过 ``apiFetch`` 调 ``GET /api/voice-keys`` 回读，接口只回
+//   布尔值 —— 本段**绝不回显任何明文 Key**，也不回显环境变量名；
+// * 只展示白名单内的三个 Provider（fish_audio / minimax / elevenlabs），与后端
+//   ``VOICE_KEY_PROVIDERS`` 封闭白名单一一对应；出现未知 Provider 一律忽略；
+// * 读取失败时给出明确中文错误提示（绝不静默降级成「未配置」误导用户）；
+// * DOM 全部惰性创建（先 getElementById 再 createElement），沿用现有
+//   pi-* / pill / 弹窗样式类 —— index.html / styles.css 零改动；
+// * 弹窗打开时的自动刷新用「包装（wrap）挂尾钩子」实现，T13d1a / T13d1b 已交付
+//   的函数体一行不动（与既有的 ipWrapModalOpen 同理，尾钩子可叠加）。
+
+/** Key 配置区容器 id（惰性创建）。 */
+const VOICE_KEY_PANEL_ID = 'ip-profile-voice-key-panel';
+/** Key 配置区三行 Provider 状态节点 id 前缀。 */
+const VOICE_KEY_ROW_PREFIX = 'ip-profile-voice-key-row-';
+/** Key 配置区状态提示节点 id（错误 / 加载中 / 刷新时间）。 */
+const VOICE_KEY_STATUS_ID = 'ip-profile-voice-key-status';
+
+/**
+ * 允许展示的 Provider 白名单（顺序即渲染顺序）。
+ * 与 web/server.py 的 ``VOICE_KEY_PROVIDERS`` 严格对齐：接口只按这份封闭名单
+ * 回布尔值，前端也只按这份名单渲染，绝不接受 / 展示名单之外的键。
+ */
+const VOICE_KEY_PROVIDERS = [
+  { key: 'fish_audio', label: 'FishAudio', applyHint: 'https://fish.audio' },
+  { key: 'minimax', label: 'MiniMax', applyHint: 'https://platform.minimaxi.com' },
+  { key: 'elevenlabs', label: 'ElevenLabs', applyHint: 'https://elevenlabs.io' },
+];
+
+/** 状态徽标文案（验收点：必须出现「已配置 / 未配置」两串中文文案）。 */
+const VOICE_KEY_CONFIGURED_TEXT = '已配置';
+const VOICE_KEY_MISSING_TEXT = '未配置';
+/** 读取失败时的徽标文案：与「未配置」严格区分，避免把故障误报成「Key 丢了」。 */
+const VOICE_KEY_FAILED_TEXT = '读取失败';
+
+/**
+ * Key 配置状态：``status`` 里只存布尔值，永远不存 Key 明文。
+ * ``loaded`` 区分「还没查过（状态未知）」与「查过但未配置」。
+ */
+const voiceKeyState = {
+  loaded: false,
+  loading: false,
+  failed: '',
+  status: {},
+  updatedAt: '',
+};
+
+/** 安全取节点（复用 T15b 的 piSafeNode，缺失时降级为 null 而非抛错）。 */
+function vkSafeNode(id) {
+  try {
+    if (typeof piSafeNode === 'function') return piSafeNode(id);
+    return document.getElementById(id);
+  } catch (err) {
+    return null;
+  }
+}
+
+/** 取 IP 声纹库弹窗容器（缺失时返回 null，由调用方给出可读提示）。 */
+function vkProfileModal() {
+  return vkSafeNode('ip-profile-modal');
+}
+
+/**
+ * 惰性创建「云端声纹 Key 配置」区块并返回容器节点。
+ *
+ * 幂等：已存在 ``#ip-profile-voice-key-panel`` 时原样复用（不重复堆叠），
+ * 并且只在弹窗内缺失该区块时才新建 —— 保证 index.html 零改动。
+ * @returns {HTMLElement|null} 区块容器；弹窗不存在时返回 null
+ */
+function vkEnsureKeyPanel() {
+  try {
+    const modal = vkProfileModal();
+    if (!modal) return null;
+    const existing = vkSafeNode(VOICE_KEY_PANEL_ID);
+    if (existing) return existing;
+
+    const panel = document.createElement('section');
+    panel.id = VOICE_KEY_PANEL_ID;
+    panel.className = 'pi-voice-key-panel';
+
+    const head = document.createElement('div');
+    head.className = 'panel-title-row';
+    const title = document.createElement('h4');
+    title.textContent = '云端声纹 Key 配置';
+    head.appendChild(title);
+    panel.appendChild(head);
+
+    const hint = document.createElement('div');
+    hint.className = 'muted-sm pi-voice-key-hint';
+    hint.textContent = '以下状态由服务端回读，只显示是否已配置，绝不回显 Key 明文。';
+    panel.appendChild(hint);
+
+    // 三行 Provider：状态徽标 + 状态文案（输入框 / 保存按钮留给后续任务）。
+    VOICE_KEY_PROVIDERS.forEach((provider) => {
+      const row = document.createElement('div');
+      row.id = `${VOICE_KEY_ROW_PREFIX}${provider.key}`;
+      row.className = 'pi-voice-key-row';
+      row.dataset.provider = provider.key;
+
+      const name = document.createElement('span');
+      name.className = 'pi-voice-key-name';
+      name.textContent = provider.label;
+      row.appendChild(name);
+
+      const badge = document.createElement('span');
+      badge.className = 'pill pill-muted pi-voice-key-badge';
+      badge.textContent = '检查中';
+      row.appendChild(badge);
+
+      const state = document.createElement('span');
+      state.className = 'muted-sm pi-voice-key-state';
+      state.textContent = '状态未知（打开弹窗后自动刷新）';
+      row.appendChild(state);
+
+      panel.appendChild(row);
+    });
+
+    const status = document.createElement('div');
+    status.id = VOICE_KEY_STATUS_ID;
+    status.className = 'pi-status-line';
+    status.setAttribute('aria-live', 'polite');
+    panel.appendChild(status);
+
+    // 追加到弹窗内容区尾部，不覆盖既有 DOM 结构。
+    const body = modal.querySelector('.pi-modal-body') || modal;
+    body.appendChild(panel);
+    return panel;
+  } catch (err) {
+    if (typeof piDomWarn === 'function') {
+      piDomWarn(`云端声纹 Key 配置区创建失败：${piText(err && err.message)}`);
+    }
+    return null;
+  }
+}
+
+/**
+ * 归一化 ``GET /api/voice-keys`` 响应：只保留白名单 Provider 的布尔值。
+ * 任何字符串（Key 明文 / 环境变量名）都不会被保留 —— 本段只认 ``true``。
+ * @param {object} data 接口响应体
+ * @returns {object} ``{fish_audio: bool, minimax: bool, elevenlabs: bool}``
+ */
+function vkNormalizeStatus(data) {
+  const source = data && typeof data === 'object' ? data : {};
+  const status = {};
+  VOICE_KEY_PROVIDERS.forEach((provider) => {
+    status[provider.key] = source[provider.key] === true;
+  });
+  return status;
+}
+
+/**
+ * 渲染三行 Provider 的配置状态（已配置 / 未配置）。
+ * 只写状态文案与徽标颜色，**不写任何明文 Key**。
+ *
+ * 三态必须分开建模（否则「读取失败」会被误读成「未配置」）：
+ *   loaded=false 且 failed='' → 检查中（状态未知）
+ *   loaded=false 且 failed!='' → 读取失败（明确报错，绝不冒充「未配置」）
+ *   loaded=true  → 已配置 / 未配置
+ * @param {object} status ``vkNormalizeStatus`` 的结果
+ * @param {boolean} loaded 是否已成功回读过
+ */
+function vkRenderKeyStatuses(status, loaded) {
+  const failed = piText(voiceKeyState.failed);
+  VOICE_KEY_PROVIDERS.forEach((provider) => {
+    const row = vkSafeNode(`${VOICE_KEY_ROW_PREFIX}${provider.key}`);
+    if (!row) return;
+    const badge = row.querySelector('.pi-voice-key-badge');
+    const stateNode = row.querySelector('.pi-voice-key-state');
+    const configured = Boolean(status && status[provider.key] === true);
+    if (!loaded && failed) {
+      if (badge) {
+        badge.className = 'pill pill-muted pi-voice-key-badge';
+        badge.textContent = VOICE_KEY_FAILED_TEXT;
+      }
+      if (stateNode) stateNode.textContent = `${provider.label} 配置状态读取失败，请重试`;
+      return;
+    }
+    if (!loaded) {
+      if (badge) {
+        badge.className = 'pill pill-muted pi-voice-key-badge';
+        badge.textContent = '检查中';
+      }
+      if (stateNode) stateNode.textContent = '状态未知（打开弹窗后自动刷新）';
+      return;
+    }
+    if (badge) {
+      badge.className = `pill pi-voice-key-badge ${configured ? 'pill-ok' : 'pill-warn'}`;
+      badge.textContent = configured ? VOICE_KEY_CONFIGURED_TEXT : VOICE_KEY_MISSING_TEXT;
+    }
+    if (stateNode) {
+      stateNode.textContent = configured
+        ? `${provider.label} 已配置：可直接用该 Provider 克隆声纹`
+        : `${provider.label} 未配置：到 ${provider.applyHint} 申请后配置再克隆`;
+    }
+  });
+}
+
+/** 写 Key 配置区的状态提示行（加载中 / 失败诊断 / 最近刷新时间）。 */
+function vkSetKeyStatus(message, tone = '') {
+  const box = vkSafeNode(VOICE_KEY_STATUS_ID);
+  if (!box) return;
+  box.textContent = piText(message);
+  box.className = tone ? `pi-status-line is-${tone}` : 'pi-status-line';
+}
+
+/**
+ * 刷新云端声纹 Key 配置状态：``apiFetch`` → ``GET /api/voice-keys``。
+ *
+ * 失败时明确报错（状态行中文诊断 + toast），绝不静默把「读取失败」显示成
+ * 「未配置」—— 那会让用户误以为 Key 丢了。
+ * @param {object} options ``{silent: boolean}`` 静默模式只更新状态行
+ * @returns {Promise<object|null>} 归一化后的状态；失败返回 null
+ */
+async function vkRefreshKeyStatus(options = {}) {
+  const { silent = false } = options;
+  if (voiceKeyState.loading) return null;
+  vkEnsureKeyPanel();
+  voiceKeyState.loading = true;
+  vkSetKeyStatus('正在读取云端声纹 Key 配置状态…');
+  try {
+    const res = await apiFetch('/api/voice-keys', { method: 'GET', silent });
+    let data = {};
+    try {
+      data = await res.json();
+    } catch (err) {
+      data = {};
+    }
+    if (!res.ok) {
+      const code = piText(data.error) || `REQUEST_FAILED(${res.status})`;
+      const message = piText(data.message) || `读取云端声纹 Key 配置状态失败（HTTP ${res.status}）`;
+      voiceKeyState.failed = `${code}：${message}`;
+      voiceKeyState.loaded = false;
+      vkRenderKeyStatuses({}, false);
+      vkSetKeyStatus(`云端声纹 Key 配置状态读取失败 —— ${code}：${message}`, 'error');
+      if (!silent) showToast(`云端声纹 Key 配置状态读取失败：${message}`, 'error');
+      return null;
+    }
+    voiceKeyState.status = vkNormalizeStatus(data);
+    voiceKeyState.loaded = true;
+    voiceKeyState.failed = '';
+    voiceKeyState.updatedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    vkRenderKeyStatuses(voiceKeyState.status, true);
+    vkSetKeyStatus(`云端声纹 Key 配置状态已刷新（${voiceKeyState.updatedAt}）`, 'success');
+    return voiceKeyState.status;
+  } catch (err) {
+    // 网络层失败（服务未起 / 断网 / 超时）同样明确报错，不静默假成功。
+    const reason = piText(err && err.message) || '未知网络错误';
+    voiceKeyState.failed = reason;
+    voiceKeyState.loaded = false;
+    vkRenderKeyStatuses({}, false);
+    vkSetKeyStatus(`云端声纹 Key 配置状态读取失败：${reason}`, 'error');
+    return null;
+  } finally {
+    voiceKeyState.loading = false;
+  }
+}
+
+/**
+ * 弹窗打开时自动刷新 Key 配置状态。
+ * 不 await：刷新失败只影响区块内提示，不阻塞 T13d1a 的列表加载链路。
+ */
+function vkRefreshKeyStatusOnOpen() {
+  try {
+    vkEnsureKeyPanel();
+    vkRefreshKeyStatus({ silent: true });
+  } catch (err) {
+    if (typeof piDomWarn === 'function') {
+      piDomWarn(`云端声纹 Key 配置状态刷新失败：${piText(err && err.message)}`);
+    }
+  }
+}
+
+/**
+ * 用包装（wrap）把自动刷新挂到既有弹窗打开逻辑尾部。
+ * 幂等：重复调用只会绑一次；不改 T13d1a / T13d1b 的函数体。
+ * 注意：既有的 ipWrapModalOpen 已经包过一层 —— 继续包装可叠加尾钩子。
+ */
+function vkWrapModalOpen() {
+  if (vkWrapModalOpen._bound) return;
+  vkWrapModalOpen._bound = true;
+  if (typeof ipOpenProfileModal !== 'function') return;
+  const originalOpen = ipOpenProfileModal;
+  ipOpenProfileModal = async function wrappedIpOpenProfileModal(...args) {
+    const result = await originalOpen.apply(this, args);
+    vkRefreshKeyStatusOnOpen();
+    return result;
+  };
+}
+
+vkWrapModalOpen();

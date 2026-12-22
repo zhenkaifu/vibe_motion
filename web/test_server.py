@@ -3339,6 +3339,217 @@ class ProjectIpDomGuardTest(unittest.TestCase):
         self.assertTrue(render["resultPresent"], "渲染结果区未创建")
         self.assertIn("尚未渲染", render["resultText"], "渲染区空白：应有明确空态文案")
 
+class VoiceKeyPanelStructureTest(unittest.TestCase):
+    """``web/static/app.js`` 云端声纹 Key 配置区结构回归（T16b-1）。
+
+    本类只读 ``app.js`` 源码做静态结构断言（不执行 JS、不依赖浏览器）：
+    * IP 声纹库弹窗内的「云端声纹 Key 配置」区块已追加，且走 ``apiFetch``
+      调 ``GET /api/voice-keys``（复用 T14a 的 fetch 封装）；
+    * 三个白名单 Provider 名（FishAudio / MiniMax / ElevenLabs → fish_audio /
+      minimax / elevenlabs）齐备，且「已配置 / 未配置」状态文案齐备；
+    * 状态绝不回显明文 Key：归一化只接受 ``=== true``，状态对象只存布尔值；
+    * 弹窗打开时用 wrap 尾钩子自动刷新，T13d1a / T13d1b 已交付函数体一行未改；
+    * DOM 惰性创建（先探测再 createElement），index.html / styles.css 零改动，
+      沿用既有 pi-* / pill 样式类。
+    """
+
+    APP_JS = WEB_DIR / "static" / "app.js"
+    SECTION_MARKER = "// ── 云端声纹 Key 配置状态展示（T16b-1）"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.source = cls.APP_JS.read_text(encoding="utf-8")
+        cls.marker_found = cls.SECTION_MARKER in cls.source
+        # T16b-1 追加段落：从区块标题注释到文件末尾（本段是文件最后一段交付）。
+        cls.region = cls.source.split(cls.SECTION_MARKER, 1)[1] if cls.marker_found else ""
+
+    def _function_body(self, signature: str) -> str:
+        """按花括号配平从源码里抽出 ``signature`` 开头的函数体（不做正则猜）。"""
+        start = self.source.find(signature)
+        self.assertGreater(start, -1, f"app.js 缺少函数：{signature}")
+        # 从签名末尾往后找函数体的 "{"：签名参数里的默认值也可能含 "{"，
+        # 所以先跳到签名本身的结尾（行尾的 ``) {``）再定位。
+        sig_end = self.source.find("{", start + len(signature))
+        self.assertGreater(sig_end, -1, f"函数签名后未找到函数体：{signature}")
+        i = sig_end
+        depth = 0
+        while i < len(self.source):
+            ch = self.source[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return self.source[start : i + 1]
+            i += 1
+        raise AssertionError(f"函数花括号未配平：{signature}")
+
+    # ------------------------------------------------------------------ #
+    # 1. 区块存在 + 请求点
+    # ------------------------------------------------------------------ #
+    def test_voice_key_section_appended(self) -> None:
+        self.assertTrue(self.marker_found, "app.js 缺少 T16b-1 云端声纹 Key 配置区段落")
+        self.assertIn("云端声纹 Key 配置", self.region, "区块标题文案缺失")
+        self.assertIn("VOICE_KEY_PANEL_ID", self.region, "缺少 Key 配置区容器 id 常量")
+        self.assertIn("ip-profile-voice-key-panel", self.region, "缺少 Key 配置区容器 id")
+
+    def test_request_point_uses_api_fetch_against_voice_keys(self) -> None:
+        body = self._function_body("async function vkRefreshKeyStatus(options = {})")
+        self.assertIn(
+            "apiFetch('/api/voice-keys'",
+            body,
+            "状态回读必须走 T14a 的 apiFetch 调 GET /api/voice-keys",
+        )
+        self.assertIn("'GET'", body, "回读必须是显式 GET")
+        self.assertNotIn("'PUT'", body, "T16b-1 只做状态展示，不得发出 PUT 写入请求")
+        self.assertNotIn("method: 'PUT'", self.region, "T16b-1 不涉及 Key 写入（留给 T16b-2）")
+
+    # ------------------------------------------------------------------ #
+    # 2. 三个白名单 Provider + 状态文案
+    # ------------------------------------------------------------------ #
+    def test_three_whitelisted_providers_present(self) -> None:
+        self.assertIn("const VOICE_KEY_PROVIDERS = [", self.region, "缺少 Provider 白名单数组")
+        for key, label in (
+            ("fish_audio", "FishAudio"),
+            ("minimax", "MiniMax"),
+            ("elevenlabs", "ElevenLabs"),
+        ):
+            self.assertIn(f"key: '{key}'", self.region, f"缺少白名单 Provider key：{key}")
+            self.assertIn(f"label: '{label}'", self.region, f"缺少 Provider 显示名：{label}")
+
+    def test_configured_and_missing_status_text_present(self) -> None:
+        self.assertIn("const VOICE_KEY_CONFIGURED_TEXT = '已配置';", self.region)
+        self.assertIn("const VOICE_KEY_MISSING_TEXT = '未配置';", self.region)
+        render_body = self._function_body("function vkRenderKeyStatuses(status, loaded)")
+        self.assertIn("VOICE_KEY_CONFIGURED_TEXT", render_body, "已配置文案未参与渲染")
+        self.assertIn("VOICE_KEY_MISSING_TEXT", render_body, "未配置文案未参与渲染")
+        self.assertIn("pill-ok", render_body, "已配置徽标应复用既有 pill-ok 样式")
+        self.assertIn("pill-warn", render_body, "未配置徽标应复用既有 pill-warn 样式")
+        self.assertIn("textContent", render_body, "状态文案必须用 textContent 写入（防 XSS）")
+
+    # ------------------------------------------------------------------ #
+    # 3. 绝不回显明文 Key
+    # ------------------------------------------------------------------ #
+    def test_status_normalization_keeps_only_booleans(self) -> None:
+        body = self._function_body("function vkNormalizeStatus(data)")
+        self.assertIn("=== true", body, "白名单状态只认严格布尔 true，字符串一律视为未配置")
+        self.assertNotIn("api_key", self.region, "前端不得读取 / 回显 api_key 字段")
+        self.assertNotIn("FISH_AUDIO_API_KEY", self.region, "前端不得回显环境变量名")
+        self.assertNotIn("MINIMAX_API_KEY", self.region)
+        self.assertNotIn("ELEVENLABS_API_KEY", self.region)
+        state_body = self._function_body("function vkSetKeyStatus(message, tone = '')")
+        self.assertIn("textContent", state_body, "状态提示行必须用 textContent 写入")
+
+    def test_refresh_failure_reports_error_instead_of_silent_fallback(self) -> None:
+        """读取失败必须明确报错，不得静默降级成「未配置」假象。"""
+        body = self._function_body("async function vkRefreshKeyStatus(options = {})")
+        self.assertIn("if (!res.ok)", body, "必须显式处理 HTTP 非 2xx")
+        self.assertIn("读取云端声纹 Key 配置状态失败", body, "失败文案必须是可读中文诊断")
+        self.assertIn("showToast(", body, "失败需向用户给出可见提示")
+        self.assertIn("catch (err)", body, "网络层失败同样要捕获并报错")
+        self.assertIn("voiceKeyState.loaded = false", body, "失败后应回落「状态未知」而非「未配置」")
+
+    def test_render_distinguishes_failed_from_unconfigured(self) -> None:
+        """「读取失败」必须与「未配置」分开建模：故障不得冒充 Key 丢失。"""
+        self.assertIn("const VOICE_KEY_FAILED_TEXT = '读取失败';", self.region)
+        body = self._function_body("function vkRenderKeyStatuses(status, loaded)")
+        self.assertIn("VOICE_KEY_FAILED_TEXT", body, "读取失败态未单独渲染")
+        self.assertIn("voiceKeyState.failed", body, "渲染需读取失败原因以区分三态")
+        self.assertIn("配置状态读取失败", body, "失败态应给出可读中文诊断")
+        # 失败分支必须在「未配置」分支之前 return，避免降级成误导性文案
+        self.assertLess(
+            body.find("VOICE_KEY_FAILED_TEXT"),
+            body.find("VOICE_KEY_MISSING_TEXT"),
+            "失败态必须先于「未配置」分支返回",
+        )
+
+    # ------------------------------------------------------------------ #
+    # 4. 弹窗打开时自动刷新（wrap 尾钩子，不改 T13d1a / T13d1b）
+    # ------------------------------------------------------------------ #
+    def test_modal_open_wrap_hook_auto_refreshes(self) -> None:
+        self.assertIn("function vkWrapModalOpen()", self.source, "缺少弹窗打开 wrap 钩子函数")
+        self.assertIn("vkWrapModalOpen();", self.source, "wrap 钩子未被调用（打开弹窗不会自动刷新）")
+        body = self._function_body("function vkWrapModalOpen()")
+        self.assertIn("ipOpenProfileModal", body, "wrap 钩子必须挂到既有 ipOpenProfileModal 上")
+        self.assertIn("vkRefreshKeyStatusOnOpen()", body, "wrap 尾钩子应调用自动刷新")
+        self.assertIn("vkWrapModalOpen._bound", body, "wrap 钩子必须幂等（避免重复包装）")
+        self.assertIn("await originalOpen.apply(this, args)", body, "必须先执行既有打开逻辑再挂尾钩子")
+        self.assertLess(
+            body.find("await originalOpen.apply(this, args)"),
+            body.find("vkRefreshKeyStatusOnOpen()"),
+            "自动刷新必须挂在既有打开逻辑尾部（不改其行为）",
+        )
+
+    def test_open_refresh_is_non_blocking_and_guarded(self) -> None:
+        body = self._function_body("function vkRefreshKeyStatusOnOpen()")
+        self.assertIn("try {", body, "自动刷新入口需 try 包裹：失败不得影响弹窗打开")
+        self.assertIn("catch (err)", body)
+        self.assertNotIn("await", body, "自动刷新不得阻塞既有列表加载链路")
+
+    # ------------------------------------------------------------------ #
+    # 5. 惰性 DOM + 零改动 HTML/CSS
+    # ------------------------------------------------------------------ #
+    def test_key_panel_dom_is_lazily_created(self) -> None:
+        body = self._function_body("function vkEnsureKeyPanel()")
+        self.assertIn("vkSafeNode(VOICE_KEY_PANEL_ID)", body, "必须先探测既有区块（幂等）")
+        self.assertLess(
+            body.find("vkSafeNode(VOICE_KEY_PANEL_ID)"),
+            body.find("createElement("),
+            "必须「先查后建」：已有区块一律复用，避免反复打开弹窗时堆叠",
+        )
+        self.assertIn("createElement", body, "缺失时应惰性创建")
+        self.assertIn("panel.id = VOICE_KEY_PANEL_ID", body, "惰性创建的区块必须带上固定 id")
+        self.assertIn("catch (err)", body, "创建失败应返回 null 而非抛错")
+
+    def test_reuses_existing_style_classes_only(self) -> None:
+        for cls in ("pill", "pi-status-line", "panel-title-row", "pi-voice-key-row"):
+            self.assertIn(cls, self.region, f"Key 配置区未复用样式类：{cls}")
+        index_html = (WEB_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        styles_css = (WEB_DIR / "static" / "styles.css").read_text(encoding="utf-8")
+        for marker in ("ip-profile-voice-key-panel", "pi-voice-key-row", "voice-keys"):
+            self.assertNotIn(
+                marker,
+                index_html,
+                f"index.html 不应预置 {marker}（T16b-1 边界：DOM 由 JS 惰性创建）",
+            )
+        self.assertNotIn(
+            "pi-voice-key-panel",
+            styles_css,
+            "styles.css 不应新增 pi-voice-key-panel 规则（T16b-1 边界：零改动 CSS）",
+        )
+
+    # ------------------------------------------------------------------ #
+    # 6. 不破坏 T13 系列 / T14a / T15 系列既有逻辑
+    # ------------------------------------------------------------------ #
+    def test_existing_t13_t14a_t15_logic_preserved(self) -> None:
+        for marker in (
+            "async function apiFetch(path, options = {}, base = API_BASE)",
+            "function ipOpenProfileModal()",
+            "async function ipRefreshProfileList(options = {})",
+            "function bindIpProfileModal()",
+            "function ipEnsureAvatarNodes()",
+            "function ipWrapModalOpen()",
+            "function piEdgeTtsApplySubmitGuard()",
+            "function piInstallFatalErrorFallback()",
+            "function piEnsureContainer(id, options = {})",
+            "function switchStudioMode(mode)",
+        ):
+            self.assertIn(marker, self.source, f"既有 T13 / T14a / T15 交付入口被破坏：{marker}")
+
+    def test_server_route_and_frontend_contract_are_aligned(self) -> None:
+        """前端白名单必须与后端 VOICE_KEY_PROVIDERS 严格一致。"""
+        self.assertEqual(
+            set(web_server.VOICE_KEY_PROVIDERS.keys()),
+            {"fish_audio", "minimax", "elevenlabs"},
+            "后端 voice-keys 白名单被改动，前端 Key 配置区需要同步",
+        )
+        for provider in web_server.VOICE_KEY_PROVIDERS:
+            self.assertIn(
+                f"key: '{provider}'",
+                self.region,
+                f"前端 Key 配置区缺少后端白名单 Provider：{provider}",
+            )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-
