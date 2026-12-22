@@ -49,12 +49,37 @@ const PI_ASSET_MAX_COUNT = 5;
 const PI_ASSET_MAX_BYTES = 20 * 1024 * 1024;
 /** 前端扩展名白名单（与 server.py PROJECT_ASSET_EXTENSIONS 对齐） */
 const PI_ASSET_EXTENSIONS = ['png', 'jpg', 'jpeg', 'webp', 'mp4', 'mov'];
+// ── 步骤 2（T13b）：分镜审校 ────────────────────────────────────────────────
+/** 旁白字数预算：每 3 秒 ≤45 字（与 project_director.NARRATION_CHARS_PER_3S 对齐） */
+const PI_NARRATION_CHARS_PER_3S = 45;
+/** 旁白预算时间窗口：3 秒 = 90 帧 @30fps（与 project_director.FPS 对齐） */
+const PI_FRAMES_PER_3S = 90;
+/** 大字标题字数上限（与 project_director.HEADLINE_MAX_CHARS 对齐） */
+const PI_HEADLINE_MAX_CHARS = 14;
+/** 5 幕中文标签，顺序与 project_director.SCENE_ORDER 一致 */
+const PI_SCENE_KIND_LABELS = {
+  hook: '痛点钩子',
+  code_demo: '核心代码',
+  architecture: '架构拆解',
+  ui_showcase: '界面实拍',
+  ip_outro: 'IP 收尾',
+};
+/** 可走单幕 patch 的字段白名单（与 server.py PROJECT_PATCH_FIELDS 对齐） */
+const PI_PATCH_FIELDS = ['narration', 'headline', 'code_snippet'];
+/** ui_showcase 截图 select 可绑定的图片扩展名（录屏不上屏） */
+const PI_IMAGE_ASSET_EXTENSIONS = ['png', 'jpg', 'jpeg', 'webp'];
+/** 站点内素材回读 url 前缀（与 server.py _validate_plan_asset_references 对齐） */
+const PI_ASSET_URL_PREFIX = '/api/projects/assets/';
 
 const piState = {
   mode: localStorage.getItem(PI_MODE_STORAGE_KEY) || 'vibemotion',
   brief: null,
   assets: [],
   plan: null,
+  // T13b：步骤 2（分镜审校）状态
+  profiles: [],
+  voiceProvider: '',
+  planLoading: false,
   currentJobId: null,
 };
 
@@ -153,6 +178,8 @@ function switchStudioMode(mode) {
   const isProjectIp = next === 'project-ip';
   const piView = document.getElementById('view-project-ip');
   if (piView) piView.hidden = !isProjectIp;
+  // 打开 Project IP 视图：拉取 IP 档案填充 #pi-profile-select（失败已在内部提示）
+  if (isProjectIp) piLoadProfiles();
   document.querySelectorAll('.view').forEach((view) => {
     if (view.id === 'view-project-ip') return;
     // VibeMotion 主视图在 project-ip 模式下隐藏；回到 vibemotion 恢复当前视图。
@@ -1682,10 +1709,689 @@ function bindEvents() {
     if (state.view === 'workspace') renderWorkspaceWaveform();
   });
 
-  // Project IP：Studio 模式切换器 + 步骤 1（项目分析 / 素材上传）
+  // Project IP：Studio 模式切换器 + 步骤 1（项目分析 / 素材上传）+ 步骤 2（分镜审校）
   bindStudioModeSwitch();
   bindProjectIpStepOne();
+  bindProjectIpStepTwo();
 }
+
+// ── Project IP：步骤 2 分镜卡片渲染 / 编辑 / 单幕重生成（T13b）──────────────
+
+/** 取字符串字段的安全文本（null/undefined/对象一律收敛成空串）。 */
+function piText(value) {
+  if (value === null || value === undefined) return '';
+  return typeof value === 'string' ? value : String(value);
+}
+
+/** 旁白字数预算：ceil(durationInFrames / 90) * 45，与 project_director._narration_limit 同源。 */
+function piNarrationLimit(durationInFrames) {
+  const frames = Math.max(Number(durationInFrames) || 0, 1);
+  const windows = Math.max(1, Math.ceil(frames / PI_FRAMES_PER_3S));
+  return windows * PI_NARRATION_CHARS_PER_3S;
+}
+
+/** 5 幕中文标签：未知 kind 原样回显，绝不显示 undefined。 */
+function piSceneKindLabel(kind) {
+  const key = piText(kind);
+  return PI_SCENE_KIND_LABELS[key] || key || '未命名幕';
+}
+
+/** 取 plan.scenes 的安全数组。 */
+function piPlanScenes() {
+  const plan = piState.plan;
+  if (!plan || typeof plan !== 'object') return [];
+  return Array.isArray(plan.scenes) ? plan.scenes : [];
+}
+
+/** 按 scene id 在 piState.plan.scenes 中定位下标；找不到返回 -1。 */
+function piFindSceneIndex(sceneId) {
+  return piPlanScenes().findIndex((scene) => scene && piText(scene.id) === piText(sceneId));
+}
+
+/** 从 plan 里取素材回读 url：`/api/projects/assets/{asset_id}`，非法则空串。 */
+function piAssetUrlFromId(assetId) {
+  const id = piText(assetId).trim();
+  return id ? `${PI_ASSET_URL_PREFIX}${id}` : '';
+}
+
+/** 由回调 url 反推 asset_id（非站内 url 返回空串）。 */
+function piAssetIdFromUrl(url) {
+  const raw = piText(url).trim();
+  if (!raw.startsWith(PI_ASSET_URL_PREFIX)) return '';
+  return raw.slice(PI_ASSET_URL_PREFIX.length);
+}
+
+/**
+ * 字数预算校验：给单个输入控件与统计 span 实时加 / 去 `.over-budget`。
+ * narration 预算 = ceil(durationInFrames / 90) * 45 字；headline ≤ 14 字。
+ */
+function piApplyBudget(scene, elements) {
+  if (!scene || !elements) return;
+  const { headlineInput, narrationInput, headlineCount, narrationCount } = elements;
+
+  if (headlineInput) {
+    const headline = piText(scene.headline);
+    const overHeadline = headline.length > PI_HEADLINE_MAX_CHARS;
+    headlineInput.classList.toggle('over-budget', overHeadline);
+    if (headlineCount) {
+      headlineCount.textContent = `${headline.length}/${PI_HEADLINE_MAX_CHARS} 字`;
+      headlineCount.classList.toggle('over-budget', overHeadline);
+    }
+  }
+
+  if (narrationInput) {
+    const narration = piText(scene.narration);
+    const limit = piNarrationLimit(scene.durationInFrames);
+    const overNarration = narration.length > limit;
+    narrationInput.classList.toggle('over-budget', overNarration);
+    if (narrationCount) {
+      narrationCount.textContent = overNarration
+        ? `${narration.length}/${limit} 字 · 超出 ${narration.length - limit} 字`
+        : `${narration.length}/${limit} 字`;
+      narrationCount.classList.toggle('over-budget', overNarration);
+    }
+  }
+}
+
+/** 取单张卡片上的 DOM 引用（用于实时校验与值收集）。 */
+function piSceneCardElements(sceneId) {
+  const list = document.getElementById('pi-scenes');
+  if (!list) return null;
+  const cards = Array.from(list.querySelectorAll('.pi-scene-card'));
+  const card = cards.find((node) => node.dataset.sceneId === piText(sceneId)) || null;
+  if (!card) return null;
+  return {
+    card,
+    headlineInput: card.querySelector('[data-field="headline"]'),
+    narrationInput: card.querySelector('[data-field="narration"]'),
+    headlineCount: card.querySelector('[data-count="headline"]'),
+    narrationCount: card.querySelector('[data-count="narration"]'),
+    snippetInput: card.querySelector('[data-field="code_snippet"]'),
+    assetSelect: card.querySelector('[data-field="asset"]'),
+    regenBtn: card.querySelector('[data-action="regen-scene"]'),
+  };
+}
+
+/** 构造 ui_showcase 卡片的截图下拉（选项来自 piState.assets 中的图片素材）。 */
+function piBuildAssetSelect(scene) {
+  const select = document.createElement('select');
+  select.className = 'pi-select pi-scene-asset-select';
+  select.dataset.field = 'asset';
+
+  const payload = scene.payload && typeof scene.payload === 'object' ? scene.payload : {};
+  const currentUrl = piText(payload.asset);
+
+  const placeholder = document.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent = '不绑定截图（渲染层走占位框）';
+  select.appendChild(placeholder);
+
+  let matched = false;
+  piState.assets.forEach((asset) => {
+    const assetId = piText(asset.asset_id);
+    const filename = piText(asset.filename) || assetId;
+    const ext = piFileExtension(filename);
+    // 只有图片素材能上屏（与 server.py _bind_ui_asset 同源规则）
+    if (!PI_IMAGE_ASSET_EXTENSIONS.includes(ext)) return;
+    const option = document.createElement('option');
+    option.value = piAssetUrlFromId(assetId);
+    option.textContent = filename;
+    if (currentUrl && option.value === currentUrl) matched = true;
+    select.appendChild(option);
+  });
+
+  // plan 里的 asset 已不在当前素材列表（旧上传残留）：显式回显而不是悄悄丢掉
+  if (currentUrl && !matched) {
+    const stale = document.createElement('option');
+    stale.value = currentUrl;
+    stale.textContent = `${currentUrl.split('/').pop()}（已失效，请重新上传）`;
+    select.appendChild(stale);
+  }
+  select.value = currentUrl || '';
+  return select;
+}
+
+/** 渲染单张分镜卡片（含字段绑定、字数统计与重生成按钮）。 */
+function renderPlanSceneCard(scene, index) {
+  const card = document.createElement('div');
+  card.className = 'pi-scene-card';
+  card.dataset.sceneId = piText(scene.id);
+  card.dataset.sceneKind = piText(scene.kind);
+
+  // ── 卡片头部：序号 + kind 标签 + 时间轴信息 ────────────────────────────
+  const head = document.createElement('div');
+  head.className = 'pi-scene-head';
+
+  const indexEl = document.createElement('span');
+  indexEl.className = 'pi-scene-index';
+  indexEl.textContent = String(index + 1);
+  head.appendChild(indexEl);
+
+  const tag = document.createElement('span');
+  tag.className = 'pi-scene-tag';
+  tag.dataset.sceneKind = piText(scene.kind);
+  tag.textContent = `第 ${index + 1} 幕 · ${piSceneKindLabel(scene.kind)}`;
+  head.appendChild(tag);
+
+  const meta = document.createElement('span');
+  meta.className = 'pi-scene-meta';
+  const startFrame = Number(scene.startFrame) || 0;
+  const durationInFrames = Number(scene.durationInFrames) || 0;
+  meta.textContent = `帧 ${startFrame} → ${startFrame + durationInFrames} · ${durationInFrames} 帧（${(durationInFrames / 30).toFixed(1)}s）`;
+  head.appendChild(meta);
+
+  const regenBtn = document.createElement('button');
+  regenBtn.type = 'button';
+  regenBtn.className = 'btn btn-ghost btn-sm pi-scene-regen';
+  regenBtn.dataset.action = 'regen-scene';
+  regenBtn.dataset.sceneId = piText(scene.id);
+  regenBtn.textContent = '↻ 重生成';
+  regenBtn.title = '只重生成这一幕，帧布局与其余分镜保持不变';
+  head.appendChild(regenBtn);
+  card.appendChild(head);
+
+  // ── 卡片主体：字段区 ──────────────────────────────────────────────────
+  const body = document.createElement('div');
+  body.className = 'pi-scene-body';
+
+  const fields = document.createElement('div');
+  fields.className = 'pi-scene-fields';
+
+  // headline
+  const headlineField = document.createElement('div');
+  headlineField.className = 'pi-scene-field';
+  const headlineLabel = document.createElement('label');
+  headlineLabel.textContent = `大字标题（≤${PI_HEADLINE_MAX_CHARS} 字）`;
+  headlineLabel.htmlFor = `pi-scene-headline-${piText(scene.id)}`;
+  headlineField.appendChild(headlineLabel);
+
+  const headlineInput = document.createElement('input');
+  headlineInput.type = 'text';
+  headlineInput.id = `pi-scene-headline-${piText(scene.id)}`;
+  headlineInput.className = 'pi-input pi-scene-input';
+  headlineInput.dataset.field = 'headline';
+  headlineInput.maxLength = 40;
+  headlineInput.placeholder = `≤${PI_HEADLINE_MAX_CHARS} 字大字标题`;
+  headlineInput.value = piText(scene.headline);
+  headlineField.appendChild(headlineInput);
+
+  const headlineCount = document.createElement('span');
+  headlineCount.className = 'pi-word-count';
+  headlineCount.dataset.count = 'headline';
+  headlineField.appendChild(headlineCount);
+  fields.appendChild(headlineField);
+
+  // narration
+  const narrationField = document.createElement('div');
+  narrationField.className = 'pi-scene-field';
+  const narrationLabel = document.createElement('label');
+  narrationLabel.textContent = '口播旁白';
+  narrationLabel.htmlFor = `pi-scene-narration-${piText(scene.id)}`;
+  narrationField.appendChild(narrationLabel);
+
+  const narrationInput = document.createElement('textarea');
+  narrationInput.id = `pi-scene-narration-${piText(scene.id)}`;
+  narrationInput.className = 'pi-scene-textarea';
+  narrationInput.dataset.field = 'narration';
+  narrationInput.rows = 3;
+  narrationInput.placeholder = '这一幕的口播词';
+  narrationInput.value = piText(scene.narration);
+  narrationField.appendChild(narrationInput);
+
+  const narrationCount = document.createElement('span');
+  narrationCount.className = 'pi-word-count';
+  narrationCount.dataset.count = 'narration';
+  narrationField.appendChild(narrationCount);
+  fields.appendChild(narrationField);
+
+  // code_demo：代码片段定位（index / language / filepath）
+  let snippetRefs = null;
+  if (piText(scene.kind) === 'code_demo') {
+    const payload = scene.payload && typeof scene.payload === 'object' ? scene.payload : {};
+    const snippet = payload.code_snippet && typeof payload.code_snippet === 'object'
+      ? payload.code_snippet
+      : {};
+    const snippetField = document.createElement('div');
+    snippetField.className = 'pi-scene-field';
+    const snippetLabel = document.createElement('label');
+    snippetLabel.textContent = '代码片段（语言 / 文件路径 / 片段序号）';
+    snippetLabel.htmlFor = `pi-scene-snippet-${piText(scene.id)}`;
+    snippetField.appendChild(snippetLabel);
+
+    const snippetInput = document.createElement('textarea');
+    snippetInput.id = `pi-scene-snippet-${piText(scene.id)}`;
+    snippetInput.className = 'pi-scene-textarea';
+    snippetInput.dataset.field = 'code_snippet';
+    snippetInput.rows = 3;
+    snippetInput.spellcheck = false;
+    snippetInput.placeholder = 'language: python\nfilepath: pipeline/project_director.py\nindex: 0';
+    snippetInput.value = [
+      `language: ${piText(snippet.language) || 'text'}`,
+      `filepath: ${piText(snippet.filepath)}`,
+      `index: ${snippet.index === null || snippet.index === undefined ? '' : snippet.index}`,
+    ].join('\n');
+    snippetField.appendChild(snippetInput);
+
+    const snippetHint = document.createElement('span');
+    snippetHint.className = 'muted-sm';
+    const snippetCount = Number(payload.snippetCount) || 0;
+    snippetHint.textContent = snippetCount
+      ? `仓库共识别到 ${snippetCount} 段可展示代码，index 从 0 开始`
+      : '未识别到代码片段，可手工填写 language / filepath';
+    snippetField.appendChild(snippetHint);
+    fields.appendChild(snippetField);
+    snippetRefs = { input: snippetInput, payload };
+  }
+
+  // ui_showcase：截图 select（选项来自 piState.assets）
+  let assetSelect = null;
+  if (piText(scene.kind) === 'ui_showcase') {
+    const assetField = document.createElement('div');
+    assetField.className = 'pi-scene-field';
+    const assetLabel = document.createElement('label');
+    assetLabel.textContent = '上屏截图（来自本次上传的图片素材）';
+    assetLabel.htmlFor = `pi-scene-asset-${piText(scene.id)}`;
+    assetField.appendChild(assetLabel);
+
+    assetSelect = piBuildAssetSelect(scene);
+    assetSelect.id = `pi-scene-asset-${piText(scene.id)}`;
+    assetField.appendChild(assetSelect);
+
+    const assetHint = document.createElement('span');
+    assetHint.className = 'muted-sm';
+    assetHint.textContent = piState.assets.length
+      ? '录屏素材不会出现在这里：ui_showcase 只承接静态截图'
+      : '还没有上传图片素材，先在上一步上传截图再回来绑定';
+    assetField.appendChild(assetHint);
+    fields.appendChild(assetField);
+  }
+
+  body.appendChild(fields);
+
+  // 右侧缩略图（可预期缺失素材在卡片内 onError 占位回退）
+  const thumb = document.createElement('div');
+  thumb.className = 'pi-scene-thumb';
+  const thumbUrl = piText(scene.kind) === 'ui_showcase'
+    ? piText((scene.payload && scene.payload.asset) || '')
+    : '';
+  if (thumbUrl) {
+    const img = document.createElement('img');
+    img.src = thumbUrl;
+    img.alt = `${piSceneKindLabel(scene.kind)}预览`;
+    img.loading = 'lazy';
+    img.addEventListener('error', () => {
+      thumb.innerHTML = '';
+      const fallback = document.createElement('div');
+      fallback.className = 'pi-scene-thumb-empty';
+      const icon = document.createElement('div');
+      icon.className = 'empty-icon';
+      icon.textContent = '🖼';
+      fallback.appendChild(icon);
+      const text = document.createElement('span');
+      text.textContent = '截图加载失败，请重新上传素材';
+      fallback.appendChild(text);
+      thumb.appendChild(fallback);
+    });
+    thumb.appendChild(img);
+  } else {
+    const empty = document.createElement('div');
+    empty.className = 'pi-scene-thumb-empty';
+    const icon = document.createElement('div');
+    icon.className = 'empty-icon';
+    icon.textContent = '✦';
+    empty.appendChild(icon);
+    const text = document.createElement('span');
+    text.textContent = piText(scene.kind) === 'ui_showcase'
+      ? '未绑定截图'
+      : '这一幕由代码渲染，无需素材';
+    empty.appendChild(text);
+    thumb.appendChild(empty);
+  }
+  body.appendChild(thumb);
+  card.appendChild(body);
+
+  // 卡片底栏
+  const foot = document.createElement('div');
+  foot.className = 'pi-scene-foot';
+  const footHint = document.createElement('span');
+  footHint.className = 'muted-sm';
+  footHint.textContent = '文案改动即时生效，帧布局不可在此修改';
+  foot.appendChild(footHint);
+  card.appendChild(foot);
+
+  // ── 字数统计与超预算标黄（首次渲染就要生效）────────────────────────────
+  piApplyBudget(scene, { headlineInput, narrationInput, headlineCount, narrationCount });
+
+  // ── 字段绑定：实时写回 piState.plan.scenes 并重新校验 ──────────────────
+  const writeScene = (mutate) => {
+    const idx = piFindSceneIndex(scene.id);
+    if (idx < 0) return null;
+    const target = piState.plan.scenes[idx];
+    mutate(target);
+    piApplyBudget(target, { headlineInput, narrationInput, headlineCount, narrationCount });
+    return target;
+  };
+
+  headlineInput.addEventListener('input', () => {
+    writeScene((target) => {
+      target.headline = headlineInput.value;
+    });
+  });
+
+  narrationInput.addEventListener('input', () => {
+    writeScene((target) => {
+      target.narration = narrationInput.value;
+    });
+  });
+
+  if (snippetRefs) {
+    // 代码片段是「language / filepath / index」三行的键值文本，逐行解析后
+    // 合并写回 payload.code_snippet（保持与 patch 契约同样的字段形状）。
+    snippetRefs.input.addEventListener('input', () => {
+      const raw = snippetRefs.input.value;
+      const parsed = {};
+      raw.split('\n').forEach((line) => {
+        const sep = line.indexOf(':');
+        if (sep <= 0) return;
+        const key = line.slice(0, sep).trim().toLowerCase();
+        const value = line.slice(sep + 1).trim();
+        if (key === 'language' && value) parsed.language = value;
+        if (key === 'filepath') parsed.filepath = value;
+        if (key === 'index') {
+          if (value === '') parsed.index = null;
+          else if (/^\d+$/.test(value)) parsed.index = Number(value);
+        }
+      });
+      writeScene((target) => {
+        const payload = target.payload && typeof target.payload === 'object' ? target.payload : {};
+        const current = payload.code_snippet && typeof payload.code_snippet === 'object'
+          ? payload.code_snippet
+          : {};
+        payload.code_snippet = { ...current, ...parsed };
+        target.payload = payload;
+      });
+    });
+  }
+
+  if (assetSelect) {
+    assetSelect.addEventListener('change', () => {
+      const nextUrl = assetSelect.value;
+      writeScene((target) => {
+        const payload = target.payload && typeof target.payload === 'object' ? target.payload : {};
+        payload.asset = nextUrl || null;
+        target.payload = payload;
+      });
+      // 缩略图跟着当前绑定刷新（未绑定则回到占位框）
+      thumb.innerHTML = '';
+      if (nextUrl) {
+        const img = document.createElement('img');
+        img.src = nextUrl;
+        img.alt = '界面实拍预览';
+        img.addEventListener('error', () => {
+          thumb.innerHTML = '';
+          const fallback = document.createElement('div');
+          fallback.className = 'pi-scene-thumb-empty';
+          fallback.textContent = '截图加载失败，请重新上传素材';
+          thumb.appendChild(fallback);
+        });
+        thumb.appendChild(img);
+      } else {
+        const empty = document.createElement('div');
+        empty.className = 'pi-scene-thumb-empty';
+        empty.textContent = '未绑定截图';
+        thumb.appendChild(empty);
+      }
+    });
+  }
+
+  regenBtn.addEventListener('click', () => {
+    piRegenerateScene(scene.id);
+  });
+
+  return card;
+}
+
+/** 渲染全部分镜卡片（空 plan 时切换空态）。 */
+function renderSceneCards(plan) {
+  const list = document.getElementById('pi-scenes');
+  const empty = document.getElementById('pi-scenes-empty');
+  if (!list) return;
+  list.innerHTML = '';
+  const scenes = plan && Array.isArray(plan.scenes) ? plan.scenes : [];
+  if (!scenes.length) {
+    if (empty) empty.hidden = false;
+    return;
+  }
+  if (empty) empty.hidden = true;
+  scenes.forEach((scene, index) => {
+    if (!scene || typeof scene !== 'object') return;
+    list.appendChild(renderPlanSceneCard(scene, index));
+  });
+}
+
+/** 仅替换单张卡片 DOM（保持其余卡与时间轴不动）。 */
+function piReplaceSceneCard(scene) {
+  if (!scene || typeof scene !== 'object') return;
+  const list = document.getElementById('pi-scenes');
+  if (!list) return;
+  const index = piFindSceneIndex(scene.id);
+  const existing = Array.from(list.querySelectorAll('.pi-scene-card'))
+    .find((node) => node.dataset.sceneId === piText(scene.id));
+  const nextCard = renderPlanSceneCard(scene, index < 0 ? 0 : index);
+  if (existing) {
+    existing.replaceWith(nextCard);
+  } else {
+    list.appendChild(nextCard);
+  }
+}
+
+/** 计划状态行（成功 / 失败文案），不打断用户编辑。 */
+function piSetPlanStatus(message, kind = '') {
+  const line = document.getElementById('pi-plan-status');
+  if (!line) return;
+  line.textContent = message || '';
+  line.classList.remove('is-error', 'is-success');
+  if (kind === 'error') line.classList.add('is-error');
+  if (kind === 'success') line.classList.add('is-success');
+}
+
+/** 读取步骤 2 的选项区（比例 / 时长 / 声纹 Provider）。 */
+function piCollectPlanOptions() {
+  const aspect = piText(document.getElementById('pi-aspect')?.value).trim() || '9:16';
+  const duration = piText(document.getElementById('pi-duration')?.value).trim() || '30s';
+  return {
+    aspect_ratio: aspect,
+    duration,
+    voice_provider: piState.voiceProvider || undefined,
+  };
+}
+
+/** 收集 #pi-profile-select 的当前值。 */
+function piSelectedProfileId() {
+  const select = document.getElementById('pi-profile-select');
+  return select ? piText(select.value).trim() : '';
+}
+
+/** GET /api/ip-profiles → 填充 #pi-profile-select（value=id，文本=displayName）。 */
+async function piLoadProfiles() {
+  const select = document.getElementById('pi-profile-select');
+  if (!select) return;
+  try {
+    const data = await api('/api/ip-profiles');
+    const profiles = Array.isArray(data.profiles) ? data.profiles : [];
+    piState.profiles = profiles;
+    const previous = select.value;
+    select.innerHTML = '';
+    if (!profiles.length) {
+      const option = document.createElement('option');
+      option.value = '';
+      option.textContent = '（还没有 IP 档案，点右上角「IP 档案管理」创建）';
+      select.appendChild(option);
+      select.disabled = true;
+      piSetPlanStatus('还没有可用的 IP 档案：先创建人设与声纹再生成分镜', 'error');
+      return;
+    }
+    select.disabled = false;
+    profiles.forEach((profile) => {
+      const option = document.createElement('option');
+      option.value = piText(profile.id);
+      const name = piText(profile.display_name) || piText(profile.displayName) || piText(profile.id);
+      option.textContent = profile.voice_id ? `${name} · 已有声纹` : `${name} · 未克隆声纹`;
+      select.appendChild(option);
+    });
+    if (previous && profiles.some((profile) => piText(profile.id) === previous)) {
+      select.value = previous;
+    }
+  } catch (err) {
+    piSetPlanStatus(`IP 档案加载失败：${err.message}`, 'error');
+  }
+}
+
+/** 步骤 2 主入口：POST /api/projects/plan 生成 5 幕分镜。 */
+async function piGeneratePlan() {
+  const btn = document.getElementById('pi-gen-plan');
+  const brief = piState.brief;
+  if (!brief) {
+    showToast('请先在步骤 1 分析项目，拿到仓库洞察后再生成分镜', 'error');
+    piSetPlanStatus('缺少项目分析结果：请先点「分析项目」', 'error');
+    return;
+  }
+  const profileId = piSelectedProfileId();
+  if (!profileId) {
+    showToast('请先选择一个 IP 档案（人设 + 声纹）', 'error');
+    piSetPlanStatus('缺少 IP 档案：请先创建或选择一个档案', 'error');
+    return;
+  }
+  if (piState.planLoading) return;
+  piState.planLoading = true;
+  if (btn) btn.disabled = true;
+  piSetPlanStatus('正在生成分镜方案…');
+  try {
+    const payload = {
+      brief,
+      asset_ids: piState.assets.map((asset) => piText(asset.asset_id)).filter(Boolean),
+      ip_profile_id: profileId,
+      options: piCollectPlanOptions(),
+    };
+    const data = await api('/api/projects/plan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const plan = data.plan && typeof data.plan === 'object' ? data.plan : null;
+    if (!plan) {
+      throw new Error('分镜服务未返回 plan 字段，请重试');
+    }
+    piState.plan = plan;
+    renderSceneCards(plan);
+    const scenes = piPlanScenes();
+    const warnings = Array.isArray(plan.metadata?.warnings) ? plan.metadata.warnings.length : 0;
+    const draftSource = plan.metadata?.draftSource || plan.metadata?.draft_source || 'rule';
+    piSetPlanStatus(
+      `已生成 ${scenes.length} 幕分镜（${draftSource === 'llm' ? 'DeepSeek 草案' : '规则草案'}${warnings ? ` · ${warnings} 处超预算` : ''}）`,
+      warnings ? 'error' : 'success',
+    );
+    showToast(`分镜方案已生成：共 ${scenes.length} 幕`, 'success');
+  } catch (err) {
+    piState.plan = null;
+    renderSceneCards(null);
+    piSetPlanStatus(`分镜生成失败：${err.message}`, 'error');
+    showToast(`分镜生成失败：${err.message}`, 'error');
+  } finally {
+    piState.planLoading = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+/** 由卡片当前值拼出单幕 patch（只用白名单字段）。 */
+function piCollectScenePatch(scene) {
+  const refs = piSceneCardElements(scene.id);
+  const patch = {};
+  if (refs?.headlineInput) patch.headline = refs.headlineInput.value;
+  if (refs?.narrationInput) patch.narration = refs.narrationInput.value;
+  if (refs?.snippetInput) {
+    const parsed = {};
+    refs.snippetInput.value.split('\n').forEach((line) => {
+      const sep = line.indexOf(':');
+      if (sep <= 0) return;
+      const key = line.slice(0, sep).trim().toLowerCase();
+      const value = line.slice(sep + 1).trim();
+      if (key === 'language' && value) parsed.language = value;
+      if (key === 'filepath') parsed.filepath = value;
+      if (key === 'index') {
+        if (value === '') parsed.index = null;
+        else if (/^\d+$/.test(value)) parsed.index = Number(value);
+      }
+    });
+    if (Object.keys(parsed).length) patch.code_snippet = parsed;
+  }
+  return PI_PATCH_FIELDS.reduce((acc, key) => {
+    if (key in patch) acc[key] = patch[key];
+    return acc;
+  }, {});
+}
+
+/**
+ * 单幕重生成：POST /api/projects/plan {plan, scene_id, patch, ip_profile_id}。
+ * 成功后只替换该卡 DOM 与 piState 中对应 scene，其余卡与帧布局不动。
+ */
+async function piRegenerateScene(sceneId) {
+  const id = piText(sceneId).trim();
+  if (!id) return;
+  const idx = piFindSceneIndex(id);
+  if (idx < 0) {
+    showToast(`未找到分镜幕：${id}`, 'error');
+    return;
+  }
+  const scene = piState.plan.scenes[idx];
+  const refs = piSceneCardElements(id);
+  const btn = refs?.regenBtn;
+  if (btn) btn.disabled = true;
+  piSetPlanStatus(`正在重生成第 ${idx + 1} 幕…`);
+  try {
+    const patch = piCollectScenePatch(scene);
+    const body = {
+      plan: piState.plan,
+      scene_id: id,
+      patch,
+      ip_profile_id: piSelectedProfileId() || undefined,
+    };
+    const data = await api('/api/projects/plan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const rebuilt = data.plan && typeof data.plan === 'object' ? data.plan : null;
+    const rebuiltScenes = rebuilt && Array.isArray(rebuilt.scenes) ? rebuilt.scenes : [];
+    const nextScene = rebuiltScenes.find((item) => item && piText(item.id) === id);
+    if (!nextScene) {
+      throw new Error('分镜服务未返回该幕的重生成结果');
+    }
+    // 只替换该幕：其它幕与帧布局（startFrame / durationInFrames / events）保持不动
+    piState.plan.scenes[idx] = nextScene;
+    if (rebuilt.metadata) piState.plan.metadata = rebuilt.metadata;
+    piReplaceSceneCard(nextScene);
+    piSetPlanStatus(
+      `第 ${idx + 1} 幕已重生成（帧布局保持不变：${Number(nextScene.durationInFrames) || 0} 帧）`,
+      'success',
+    );
+    showToast(`第 ${idx + 1} 幕已重生成`, 'success');
+  } catch (err) {
+    piSetPlanStatus(`单幕重生成失败：${err.message}`, 'error');
+    showToast(`单幕重生成失败：${err.message}`, 'error');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/** 绑定步骤 2 的交互：生成分镜按钮 + 重新生成分镜。 */
+function bindProjectIpStepTwo() {
+  const genBtn = document.getElementById('pi-gen-plan');
+  genBtn?.addEventListener('click', () => piGeneratePlan());
+  const regenAllBtn = document.getElementById('pi-regen-plan');
+  regenAllBtn?.addEventListener('click', () => piGeneratePlan());
+}
+
 
 // ── Boot ─────────────────────────────────────────────────────────────────────
 
