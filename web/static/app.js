@@ -3357,3 +3357,413 @@ function bindIpProfileModal() {
 }
 
 bindIpProfileModal();
+
+// ── IP 档案头像上传与预览（T13d1b）───────────────────────────────────────────
+//
+// 边界：本段只负责「头像文件选择 → 前端预校验 → multipart 上传 → 预览刷新」。
+// T13d1a 的档案 CRUD / 422 字段级错误逻辑一律复用，不重写。
+//
+// 服务端契约（web/server.py handle_upload_ip_profile_avatar）：
+//   POST /api/ip-profiles/{profile_id}/avatar
+//   multipart/form-data，part 名固定为 ``file``（文件名需带 PNG/JPG/WebP 扩展名）。
+//   成功 → 200 {avatar_file, avatarFile, profile}。服务端已做 5MB 流式截断与魔数校验，
+//   前端这层预校验只是「别把明显不合规的文件发出去」，绝不假成功。
+
+/** 头像允许的 MIME 类型（与 index.html input[accept] 与服务端白名单对齐）。 */
+const IP_AVATAR_MIME_TYPES = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp'];
+/** 头像允许的扩展名（部分系统 file.type 为空，按扩展名兜底判断）。 */
+const IP_AVATAR_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.webp'];
+/** 头像大小上限：5MB（与服务端 AVATAR_MAX_BYTES 一致）。 */
+const IP_AVATAR_MAX_BYTES = 5 * 1024 * 1024;
+/** 头像预览的失败占位图：内联 SVG，离线可用（不依赖任何外部请求）。 */
+const IP_AVATAR_PLACEHOLDER_SRC = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">'
+  + '<rect width="64" height="64" rx="32" fill="#1f2530"/>'
+  + '<circle cx="32" cy="24" r="11" fill="#4a5568"/>'
+  + '<path d="M12 56c0-11 9-18 20-18s20 7 20 18z" fill="#4a5568"/>'
+  + '</svg>',
+)}`;
+
+/** 头像上传状态：uploading 期间禁用按钮，避免连点发多个请求。 */
+const ipAvatarState = {
+  uploading: false,
+  previewUrl: '',
+};
+
+/**
+ * 惰性补齐头像相关 DOM，并返回 {input, img, placeholder, btn, error, preview}。
+ * index.html 已预置同名节点时原样复用；缺失时才创建（防节点被裁剪后脚本炸）。
+ */
+function ipEnsureAvatarNodes() {
+  const modal = document.getElementById('ip-profile-modal');
+  const existingInput = document.getElementById('ip-profile-avatar-input');
+  const existingPreview = document.getElementById('ip-profile-avatar-preview');
+
+  // 弹窗与预览/文件选择都在：直接复用既有节点（index.html 预置形态）。
+  if (existingInput && existingPreview) {
+    let img = document.getElementById('ip-profile-avatar-img');
+    if (!img) {
+      img = document.createElement('img');
+      img.id = 'ip-profile-avatar-img';
+      img.className = 'pi-avatar-img';
+      img.alt = 'IP 头像预览';
+      img.hidden = true;
+      existingPreview.appendChild(img);
+    }
+    let placeholder = document.getElementById('ip-profile-avatar-placeholder');
+    if (!placeholder) {
+      placeholder = document.createElement('span');
+      placeholder.id = 'ip-profile-avatar-placeholder';
+      placeholder.className = 'pi-avatar-placeholder';
+      placeholder.textContent = '头像';
+      existingPreview.appendChild(placeholder);
+    }
+    const fallbackHost = existingInput.parentElement || modal || document.body;
+    let btn = document.getElementById('ip-profile-avatar-btn');
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-ghost btn-sm pi-upload-btn';
+      btn.id = 'ip-profile-avatar-btn';
+      btn.textContent = '上传头像（≤5MB）';
+      fallbackHost.appendChild(btn);
+    }
+    let error = document.getElementById('ip-profile-avatar-error');
+    if (!error) {
+      error = document.createElement('div');
+      error.className = 'pi-field-error';
+      error.id = 'ip-profile-avatar-error';
+      fallbackHost.appendChild(error);
+    }
+    return { input: existingInput, img, placeholder, btn, error, preview: existingPreview };
+  }
+
+  // 弹窗都不存在：无从挂载，交给调用方 toast 报错（不假成功）。
+  if (!modal) return null;
+  const host = modal.querySelector('.pi-asset-upload-row')
+    || modal.querySelector('.pi-modal-body')
+    || modal;
+
+  let preview = existingPreview;
+  if (!preview) {
+    preview = document.createElement('div');
+    preview.className = 'pi-avatar-preview';
+    preview.id = 'ip-profile-avatar-preview';
+    host.appendChild(preview);
+  }
+  let img = document.getElementById('ip-profile-avatar-img');
+  if (!img) {
+    img = document.createElement('img');
+    img.id = 'ip-profile-avatar-img';
+    img.className = 'pi-avatar-img';
+    img.alt = 'IP 头像预览';
+    img.hidden = true;
+    preview.appendChild(img);
+  }
+  let placeholder = document.getElementById('ip-profile-avatar-placeholder');
+  if (!placeholder) {
+    placeholder = document.createElement('span');
+    placeholder.id = 'ip-profile-avatar-placeholder';
+    placeholder.className = 'pi-avatar-placeholder';
+    placeholder.textContent = '头像';
+    preview.appendChild(placeholder);
+  }
+  let input = existingInput;
+  if (!input) {
+    input = document.createElement('input');
+    input.type = 'file';
+    input.id = 'ip-profile-avatar-input';
+    input.className = 'pi-file-input';
+    input.hidden = true;
+    input.accept = IP_AVATAR_EXTENSIONS.join(',');
+    host.appendChild(input);
+  }
+  let btn = document.getElementById('ip-profile-avatar-btn');
+  if (!btn) {
+    btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-ghost btn-sm pi-upload-btn';
+    btn.id = 'ip-profile-avatar-btn';
+    btn.textContent = '上传头像（≤5MB）';
+    host.appendChild(btn);
+  }
+  let error = document.getElementById('ip-profile-avatar-error');
+  if (!error) {
+    error = document.createElement('div');
+    error.className = 'pi-field-error';
+    error.id = 'ip-profile-avatar-error';
+    host.appendChild(error);
+  }
+  return { input, img, placeholder, btn, error, preview };
+}
+
+/** 写头像错误提示（红字容器 + toast，不静默吞错）。 */
+function ipSetAvatarError(message) {
+  const text = piText(message);
+  const box = document.getElementById('ip-profile-avatar-error');
+  if (box) box.textContent = text;
+  if (text) showToast(text, 'error');
+}
+
+/** 清空头像错误提示。 */
+function ipClearAvatarError() {
+  const box = document.getElementById('ip-profile-avatar-error');
+  if (box) box.textContent = '';
+}
+
+/** 取文件扩展名（小写，带点）；无扩展名返回空串。 */
+function ipAvatarExtension(name) {
+  const value = piText(name);
+  const dot = value.lastIndexOf('.');
+  return dot > 0 ? value.slice(dot).toLowerCase() : '';
+}
+
+/**
+ * 前端预校验头像文件：类型（仅 PNG/JPG/WebP）与大小（≤5MB）。
+ * @returns {string} 通过时返回空串，否则返回中文错误提示。
+ */
+function ipValidateAvatarFile(file) {
+  if (!file) return '请选择要上传的头像文件';
+  const mime = piText(file.type).toLowerCase();
+  const extension = ipAvatarExtension(file.name);
+  // file.type 可能为空（部分系统不识别），此时按扩展名兜底判断；
+  // 两者都缺失时无法判定类型，按不合规拒绝（不把未知文件发给服务端）。
+  if (!mime && !extension) {
+    return '无法识别头像文件类型（缺少扩展名与 MIME），仅支持 PNG / JPG / WebP';
+  }
+  const mimeOk = mime ? IP_AVATAR_MIME_TYPES.includes(mime) : true;
+  const extensionOk = extension ? IP_AVATAR_EXTENSIONS.includes(extension) : mimeOk;
+  if (!mimeOk || !extensionOk) {
+    return `头像仅支持 PNG / JPG / WebP 格式，当前文件为 ${piText(file.name) || '（无文件名）'}`;
+  }
+  const size = Number(file.size) || 0;
+  if (size <= 0) return '头像文件内容为空（0 字节），请重新选择';
+  if (size > IP_AVATAR_MAX_BYTES) {
+    const mb = (size / (1024 * 1024)).toFixed(2);
+    return `头像文件过大：${mb}MB，上限 5MB，请压缩后重试`;
+  }
+  return '';
+}
+
+/**
+ * 渲染头像预览：有可用 url 显示 img，否则回退占位图。
+ * @param {string} url 头像 url（objectURL / 服务端返回地址 / 占位图 dataURL）。
+ */
+function ipRenderAvatarPreview(url) {
+  const img = document.getElementById('ip-profile-avatar-img');
+  const placeholder = document.getElementById('ip-profile-avatar-placeholder');
+  const source = piText(url);
+  if (!img) {
+    if (placeholder) placeholder.hidden = false;
+    return;
+  }
+  if (!source) {
+    img.hidden = true;
+    img.removeAttribute('src');
+    if (placeholder) placeholder.hidden = false;
+    return;
+  }
+  // 加载失败（如服务端文件已被删）→ 回退占位图，避免破图。
+  img.onerror = () => {
+    img.onerror = null;
+    img.hidden = true;
+    img.removeAttribute('src');
+    if (placeholder) placeholder.hidden = false;
+  };
+  img.src = source;
+  img.hidden = false;
+  if (placeholder) placeholder.hidden = true;
+}
+
+/**
+ * 由档案对象推导头像预览地址。
+ * 优先服务端返回的 avatar_url / avatarUrl；其次本次上传的本地 objectURL。
+ */
+function ipAvatarUrlFromProfile(profile) {
+  const source = profile && typeof profile === 'object' ? profile : {};
+  return piText(source.avatar_url) || piText(source.avatarUrl) || ipAvatarState.previewUrl;
+}
+
+/** 同步「当前编辑档案」的头像预览（切档案 / 上传成功后调用）。 */
+function ipSyncAvatarPreview(profile) {
+  const source = profile && typeof profile === 'object'
+    ? profile
+    : (ipProfileState.profiles || []).find((p) => piText(p.id) === ipProfileState.currentId);
+  const url = ipAvatarUrlFromProfile(source);
+  ipRenderAvatarPreview(url || '');
+}
+
+/**
+ * 上传头像主流程：
+ *  1. 未选文件 → toast 提示，不发请求；
+ *  2. 预校验类型/大小不通过 → toast 中文提示 + 清空选择，不发请求；
+ *  3. 档案尚无 id（未保存）→ toast「请先保存档案」，不发请求；
+ *  4. POST /api/ip-profiles/{id}/avatar（multipart，part 名 ``file``）；
+ *  5. 成功 → 刷新列表 + 表单 + 预览；失败 → 明确 toast 服务端中文诊断。
+ */
+async function ipUploadProfileAvatar() {
+  const nodes = ipEnsureAvatarNodes();
+  if (!nodes) {
+    showToast('页面缺少 IP 档案弹窗容器（#ip-profile-modal），请刷新页面重试', 'error');
+    return;
+  }
+  const { input, btn } = nodes;
+  ipClearAvatarError();
+  const file = input && input.files && input.files[0] ? input.files[0] : null;
+  if (!file) {
+    ipSetAvatarError('请先选择头像文件（PNG / JPG / WebP，≤5MB）');
+    return;
+  }
+  // 预校验不通过：明确提示并清空选择，绝不把明显不合规的文件发给服务端。
+  const problem = ipValidateAvatarFile(file);
+  if (problem) {
+    ipSetAvatarError(problem);
+    ipResetAvatarInput(input);
+    return;
+  }
+  const profileId = ipProfileState.currentId;
+  if (!profileId) {
+    ipSetAvatarError('请先保存档案，再上传头像');
+    ipResetAvatarInput(input);
+    return;
+  }
+  if (ipAvatarState.uploading) return;
+  ipAvatarState.uploading = true;
+  if (btn) btn.disabled = true;
+  const form = new FormData();
+  // part 名固定为 file：服务端 handle_upload_ip_profile_avatar 只认这个名字。
+  form.append('file', file, file.name);
+  try {
+    const res = await fetch(`/api/ip-profiles/${encodeURIComponent(profileId)}/avatar`, {
+      method: 'POST',
+      body: form,
+    });
+    let data = {};
+    try {
+      data = await res.json();
+    } catch (err) {
+      data = {};
+    }
+    if (!res.ok) {
+      const message = piText(data.message) || `头像上传失败（HTTP ${res.status}）`;
+      ipSetAvatarError(message);
+      return;
+    }
+    // 本次上传的文件立即可预览：objectURL 不依赖服务端是否提供头像静态路由。
+    if (ipAvatarState.previewUrl && typeof URL !== 'undefined' && URL.revokeObjectURL) {
+      URL.revokeObjectURL(ipAvatarState.previewUrl);
+    }
+    try {
+      ipAvatarState.previewUrl = URL.createObjectURL(file);
+    } catch (err) {
+      ipAvatarState.previewUrl = '';
+    }
+    const saved = data.profile && typeof data.profile === 'object' ? data.profile : null;
+    if (saved) {
+      ipProfileState.currentId = piText(saved.id) || ipProfileState.currentId;
+      ipFillProfileForm(saved);
+      ipSyncProfileFormMeta();
+    }
+    const avatarName = piText(data.avatar_file) || piText(data.avatarFile);
+    if (saved && avatarName && !piText(saved.avatar_file)) saved.avatar_file = avatarName;
+    ipRenderAvatarPreview(ipAvatarUrlFromProfile(saved));
+    await ipRefreshProfileList();
+    await piLoadProfiles();
+    // 刷新列表后把当前档案的头像预览再同步一次（避免列表重建把预览重置）。
+    ipSyncAvatarPreview(saved);
+    ipClearAvatarError();
+    showToast('头像已上传', 'success');
+  } catch (err) {
+    // 网络层失败也要明确报错，并回退占位图（不留破图）。
+    ipSetAvatarError(`头像上传失败：${err.message}`);
+    ipRenderAvatarPreview(ipAvatarState.previewUrl || IP_AVATAR_PLACEHOLDER_SRC);
+  } finally {
+    ipAvatarState.uploading = false;
+    if (btn) btn.disabled = false;
+    ipResetAvatarInput(input);
+  }
+}
+
+/** 清空 file input 的已选值（避免同一文件再次选择时 change 不触发）。 */
+function ipResetAvatarInput(input) {
+  if (!input) return;
+  try {
+    input.value = '';
+  } catch (err) {
+    /* 某些浏览器不允许置空，忽略即可 */
+  }
+}
+
+/** 绑定头像上传事件（按钮触发 file input、change 即上传）。幂等。 */
+function bindIpProfileAvatar() {
+  if (bindIpProfileAvatar._bound) return;
+  bindIpProfileAvatar._bound = true;
+  const nodes = ipEnsureAvatarNodes();
+  if (!nodes) return;
+  const { input, btn } = nodes;
+  btn?.addEventListener('click', (event) => {
+    event.preventDefault();
+    if (ipAvatarState.uploading) return;
+    // 未保存档案也允许先选文件（选完再提示「请先保存档案」），保持提示路径单一。
+    if (input) input.click();
+  });
+  input?.addEventListener('change', () => {
+    ipUploadProfileAvatar();
+  });
+  ipSyncAvatarPreview(null);
+}
+
+bindIpProfileAvatar();
+
+// 头像预览随「切换 / 清空档案」联动：这里用包装（wrap）而不是改 T13d1a 的函数体，
+// 保证 T13d1a 的保存 / 删除 / 错误渲染逻辑一行不动。
+function ipWrapProfileFormSync() {
+  if (ipWrapProfileFormSync._bound) return;
+  ipWrapProfileFormSync._bound = true;
+  if (typeof ipResetProfileForm === 'function') {
+    const originalReset = ipResetProfileForm;
+    ipResetProfileForm = function wrappedIpResetProfileForm(...args) {
+      const result = originalReset.apply(this, args);
+      // 清空表单 → 清掉上一张头像的本地预览，回到占位图（不留视觉误导）。
+      if (ipAvatarState.previewUrl && typeof URL !== 'undefined' && URL.revokeObjectURL) {
+        URL.revokeObjectURL(ipAvatarState.previewUrl);
+      }
+      ipAvatarState.previewUrl = '';
+      ipClearAvatarError();
+      ipRenderAvatarPreview('');
+      return result;
+    };
+  }
+  if (typeof ipLoadProfileIntoForm === 'function') {
+    const originalLoad = ipLoadProfileIntoForm;
+    ipLoadProfileIntoForm = function wrappedIpLoadProfileIntoForm(profile, ...rest) {
+      const result = originalLoad.call(this, profile, ...rest);
+      ipClearAvatarError();
+      // 切到另一档案：本地 objectURL 不再对应当前档案，先清掉再按档案同步。
+      if (ipAvatarState.previewUrl && typeof URL !== 'undefined' && URL.revokeObjectURL) {
+        URL.revokeObjectURL(ipAvatarState.previewUrl);
+      }
+      ipAvatarState.previewUrl = '';
+      ipSyncAvatarPreview(profile && typeof profile === 'object' ? profile : null);
+      return result;
+    };
+  }
+}
+
+ipWrapProfileFormSync();
+
+// 打开弹窗后也同步一次头像预览（既有 ipOpenProfileModal 同样用包装方式挂尾钩子）。
+function ipWrapModalOpen() {
+  if (ipWrapModalOpen._bound) return;
+  ipWrapModalOpen._bound = true;
+  if (typeof ipOpenProfileModal !== 'function') return;
+  const originalOpen = ipOpenProfileModal;
+  ipOpenProfileModal = async function wrappedIpOpenProfileModal(...args) {
+    const result = await originalOpen.apply(this, args);
+    ipEnsureAvatarNodes();
+    ipSyncAvatarPreview(null);
+    return result;
+  };
+}
+
+ipWrapModalOpen();
