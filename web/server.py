@@ -1362,6 +1362,82 @@ async def handle_get_job(request: web.Request) -> web.Response:
     return web.json_response({"job": job})
 
 
+# ── 生成记录只读回读（T14b）───────────────────────────────────────────────────
+#: 生成记录列表允许回传的扩展名：只读列出成片，绝不读取任何配置 / 密钥文件
+RENDER_LIST_EXTENSIONS = (".mp4",)
+#: 单次回读的文件条数上限，避免 out 目录被塞爆时把响应撑大
+RENDER_LIST_LIMIT = 200
+
+
+def _format_render_size(size: int) -> str:
+    """字节数 → 可读体积（与前端 ``piFormatBytes`` 同一展示口径）。"""
+    if size >= 1024 * 1024:
+        return f"{size / 1024 / 1024:.1f} MB"
+    return f"{max(1, round(size / 1024))} KB"
+
+
+def _scan_render_outputs() -> list[dict[str, Any]]:
+    """只读扫描 ``remotion/out`` 下的成片产物，返回文件名 + 大小。
+
+    只读目录项元数据（``stat``），不打开文件内容、不读取 ``.env`` 或任何密钥
+    文件，因此响应里不可能出现配置明文。
+
+    :raises OSError: 目录存在但不可用（不是目录 / 不可读）时抛出，由 handler
+        映射成 500 语义化错误，绝不静默返回空数组假装成功。
+    """
+    out_dir = Path(OUT_DIR)
+    # 目录不存在（还没渲染过任何成片）属于「空列表」而不是错误
+    if not out_dir.exists():
+        return []
+    if not out_dir.is_dir():
+        raise NotADirectoryError(f"渲染输出路径不是目录：{out_dir}")
+    items: list[dict[str, Any]] = []
+    for entry in out_dir.iterdir():
+        name = entry.name
+        # 隐藏文件 / 敏感配置 / 非成片一律跳过（防御式：out 目录也可能被人工写入）
+        if name.startswith("."):
+            continue
+        if not name.lower().endswith(RENDER_LIST_EXTENSIONS):
+            continue
+        try:
+            if not entry.is_file():
+                continue
+            stat = entry.stat()
+        except OSError:
+            # 单个坏条目不足以毁掉整份列表：跳过它，但绝不因此伪造结果
+            continue
+        items.append(
+            {
+                "filename": name,
+                "size": int(stat.st_size),
+                "sizeLabel": _format_render_size(int(stat.st_size)),
+                "mtime": int(stat.st_mtime),
+                # 回放地址复用既有只读输出通道（同样做路径穿越校验）
+                "url": f"/api/outputs/{name}",
+            }
+        )
+    items.sort(key=lambda item: (-int(item["mtime"]), item["filename"]))
+    return items[:RENDER_LIST_LIMIT]
+
+
+async def handle_list_renders(_request: web.Request) -> web.Response:
+    """GET /api/renders：只读回读 ``remotion/out`` 下的成片列表（T14b）。
+
+    * 空目录 / 目录不存在 → ``{"items": []}``（200），绝不 500；
+    * 目录异常（不是目录 / 不可读）→ 500 ``RENDERS_UNAVAILABLE`` + 可执行提示；
+    * 只回文件名 / 大小 / 时间 / 回放 URL，不回传任何密钥或 .env 内容。
+    """
+    try:
+        items = _scan_render_outputs()
+    except OSError as exc:
+        return _project_error(
+            "RENDERS_UNAVAILABLE",
+            f"读取成片目录失败：{exc}。请检查 remotion/out 目录权限后重试。",
+            500,
+        )
+    return web.json_response({"items": items})
+
+
 async def handle_output_video(request: web.Request) -> web.StreamResponse:
     filename = request.match_info["filename"]
     if "/" in filename or "\\" in filename or ".." in filename:
@@ -2382,6 +2458,7 @@ def create_app() -> web.Application:
     app.router.add_get("/api/jobs", handle_list_jobs)
     app.router.add_get("/api/jobs/{job_id}", handle_get_job)
     app.router.add_get("/api/outputs/{filename}", handle_output_video)
+    app.router.add_get("/api/renders", handle_list_renders)
     app.router.add_post("/api/projects/analyze", handle_analyze_project)
     app.router.add_post("/api/projects/assets", handle_upload_project_assets)
     app.router.add_post("/api/projects/plan", handle_plan_project)

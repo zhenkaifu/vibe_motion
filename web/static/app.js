@@ -21,6 +21,8 @@ const state = {
   skills: [],
   themes: [],
   jobs: [],
+  renders: [],
+  rendersError: '',
   hasYtDlp: false,
   hasDemucs: false,
   creatorVisualStyle: 'auto',
@@ -546,7 +548,7 @@ function switchView(viewName) {
   } else if (viewName === 'workspace') {
     renderWorkspace();
   } else if (viewName === 'history') {
-    loadJobs().then(renderHistory);
+    Promise.all([loadJobs(), loadRenders()]).then(renderHistory);
   }
 }
 
@@ -1461,12 +1463,109 @@ function renderSkills() {
   });
 }
 
+// ── 生成记录只读回读（T14b）───────────────────────────────────────────────────
+//
+// 数据来源两条：① GET /api/jobs（模版生成任务，含分镜与成片状态）；
+// ② GET /api/renders（只读扫描 remotion/out 下的成片产物，文件名 + 大小）。
+// 两条都走 apiFetch 封装（api() 内部即 apiFetch），因此服务未启动 / 断网 / 超时
+// 会被统一转成 API_UNREACHABLE 错误，由本段渲染成「错误态 + 重试按钮」，
+// 绝不与「列表为空」混淆。
+
+/**
+ * 惰性补齐成片只读列表容器 ``#renderList``（本任务仅允许改 app.js，
+ * 故不预置 DOM：容器缺失时插入到 ``#view-history`` 的 ``#historyList`` 之后，幂等）。
+ */
+function ensureRenderListBox() {
+  let box = document.getElementById('renderList');
+  if (box) return box;
+  const view = document.getElementById('view-history');
+  if (!view) return null;
+  box = document.createElement('div');
+  box.id = 'renderList';
+  box.className = 'history-list render-list';
+  const anchor = document.getElementById('historyList');
+  if (anchor && anchor.parentNode) {
+    anchor.parentNode.insertBefore(box, anchor.nextSibling);
+  } else {
+    view.appendChild(box);
+  }
+  return box;
+}
+
+/** 拉取成片只读列表；失败时把错误挂到 state.rendersError，不抛给调用方。 */
+async function loadRenders() {
+  try {
+    const data = await api('/api/renders');
+    state.renders = Array.isArray(data.items) ? data.items : [];
+    state.rendersError = '';
+  } catch (err) {
+    // 保留上一次成功的结果（若曾成功过）：错误态只影响提示，不丢已渲染内容
+    state.rendersError = err?.message || '成片列表拉取失败';
+  }
+  return state.renders;
+}
+
+/** 渲染成片缩略 + 可播放 <video> 网格（空列表 / 请求失败两态文案严格区分）。 */
+function renderRenders() {
+  const box = document.getElementById('renderList');
+  if (!box) return;
+  box.innerHTML = '';
+
+  if (state.rendersError) {
+    // 请求失败态：错误文案 + 重试按钮（与「暂无生成记录」空态严格区分）
+    box.innerHTML = `
+      <div class="empty-state render-error-state">
+        <p class="muted" style="color:var(--danger)">成片列表加载失败：${esc(state.rendersError)}</p>
+        <button class="btn btn-gold btn-sm" type="button" id="btnRetryRenders">↻ 重试</button>
+      </div>`;
+    const retry = box.querySelector('#btnRetryRenders');
+    if (retry) {
+      retry.addEventListener('click', async () => {
+        retry.disabled = true;
+        retry.textContent = '正在重试…';
+        state.rendersError = '';
+        await loadRenders();
+        renderRenders();
+        if (state.rendersError) toast(state.rendersError);
+      });
+    }
+    return;
+  }
+
+  if (!state.renders.length) {
+    box.innerHTML = `<div class="empty-state"><p class="muted">暂无生成记录</p></div>`;
+    return;
+  }
+
+  box.innerHTML = state.renders
+    .map(
+      (item) => `
+      <div class="history-card render-card">
+        <div class="history-top">
+          <div>
+            <div class="card-title">${esc(item.filename)}</div>
+            <div class="muted-sm">${esc(item.sizeLabel || piFormatBytes(item.size))}</div>
+          </div>
+          <a class="btn btn-gold btn-sm" href="${esc(item.url)}" download="${esc(item.filename)}">↓ 下载 MP4</a>
+        </div>
+        <div class="history-video">
+          <video controls preload="metadata" src="${esc(item.url)}#t=0.1" poster=""></video>
+        </div>
+      </div>`,
+    )
+    .join('');
+}
+
 // ── 4. Render History ────────────────────────────────────────────────────────
 
 function renderHistory() {
   const list = document.getElementById('historyList');
+  // 成片只读回读区与任务列表是两块独立数据：无论任务列表是否为空，
+  // 成片区都要按自己的空态 / 错误态渲染（两者文案严格区分）。
+  ensureRenderListBox();
+  renderRenders();
   if (!state.jobs.length) {
-    list.innerHTML = `<div class="empty-state"><p class="muted">还没有生成记录。去模版库选一个模版，输入主题即可开始生成。</p></div>`;
+    list.innerHTML = `<div class="empty-state"><p class="muted">暂无生成记录。去模版库选一个模版，输入主题即可开始生成。</p></div>`;
     return;
   }
 
@@ -1522,7 +1621,9 @@ function bindEvents() {
   document.getElementById('btnSkillsToExtractor').addEventListener('click', () => switchView('extractor'));
   document.getElementById('btnEmptyToGallery').addEventListener('click', () => switchView('gallery'));
   document.getElementById('btnWsBack').addEventListener('click', () => switchView('gallery'));
-  document.getElementById('btnRefreshJobs').addEventListener('click', () => loadJobs().then(renderHistory));
+  document.getElementById('btnRefreshJobs').addEventListener('click', () =>
+    Promise.all([loadJobs(), loadRenders()]).then(renderHistory),
+  );
 
   // Extract mode switch (upload vs URL)
   document.querySelectorAll('[data-extract-mode]').forEach((btn) => {
@@ -3057,7 +3158,15 @@ async function boot() {
     if (pills) pills.innerHTML = '<span class="pill pill-warn">服务连接异常</span>';
     return;
   }
-  await Promise.all([loadHealth(), loadThemes(), loadBgms(), loadTemplates(), loadSkills(), loadJobs()]);
+  await Promise.all([
+    loadHealth(),
+    loadThemes(),
+    loadBgms(),
+    loadTemplates(),
+    loadSkills(),
+    loadJobs(),
+    loadRenders(),
+  ]);
 }
 
 boot();

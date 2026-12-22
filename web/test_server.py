@@ -2149,6 +2149,87 @@ class ProjectHelperUnitTest(unittest.TestCase):
             self.assertIn(code, web_server.VOICE_ERROR_HINTS)
 
 
+
+class RendersListTestCase(ServerHarness):
+    """``GET /api/renders`` 只读回读接口回归（T14b）。
+
+    覆盖点
+    ------
+    * 无渲染产物（目录为空 / 目录不存在）→ 200 且 ``items == []``，绝不是 500；
+    * 目录异常（路径是普通文件 / 不可读）→ 500 ``RENDERS_UNAVAILABLE`` 语义化错误；
+    * 正常产物：只回 ``*.mp4`` 的文件名 + 大小 + 回放 URL，隐藏文件与非成片一律跳过；
+    * 响应中绝不出现 .env / 密钥明文（即使 out 目录里被人塞进 ``.env``）。
+    """
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.out_dir = Path(self._tmpdir.name) / "out"
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self._orig_out_dir = web_server.OUT_DIR
+        web_server.OUT_DIR = self.out_dir
+
+    async def asyncTearDown(self) -> None:
+        web_server.OUT_DIR = self._orig_out_dir
+        await super().asyncTearDown()
+
+    async def test_renders_empty_dir_returns_empty_array_not_500(self) -> None:
+        resp = await self.client.get("/api/renders")
+        self.assertEqual(resp.status, 200)
+        body = await resp.json()
+        self.assertEqual(body, {"items": []})
+
+    async def test_renders_missing_dir_returns_empty_array_not_500(self) -> None:
+        # 目录尚不存在（一次渲染都没跑过）同样属于「空列表」，绝不 500
+        web_server.OUT_DIR = Path(self._tmpdir.name) / "out-does-not-exist"
+        resp = await self.client.get("/api/renders")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(await resp.json(), {"items": []})
+
+    async def test_renders_broken_dir_returns_500_semantic_error(self) -> None:
+        # 路径存在但不是目录：必须 500 + 可读错误码 / 中文提示，不得静默返回空数组
+        bad = Path(self._tmpdir.name) / "not-a-dir"
+        bad.write_text("i am a file", encoding="utf-8")
+        web_server.OUT_DIR = bad
+        resp = await self.client.get("/api/renders")
+        self.assertEqual(resp.status, 500)
+        body = await resp.json()
+        self.assertEqual(body["error"], "RENDERS_UNAVAILABLE")
+        self.assertIn("读取成片目录失败", body["message"])
+        self.assertIn("remotion/out", body["message"])
+
+    async def test_renders_lists_mp4_names_and_sizes_only(self) -> None:
+        (self.out_dir / "demo.mp4").write_bytes(b"0" * 4096)
+        (self.out_dir / "shot.png").write_bytes(b"0" * 128)
+        (self.out_dir / ".env").write_text("OPENAI_API_KEY=sk-secret-value\n", encoding="utf-8")
+        (self.out_dir / "notes.txt").write_text("hello", encoding="utf-8")
+
+        resp = await self.client.get("/api/renders")
+        self.assertEqual(resp.status, 200)
+        body = await resp.json()
+        items = body["items"]
+        self.assertEqual([i["filename"] for i in items], ["demo.mp4"])
+        item = items[0]
+        self.assertEqual(item["size"], 4096)
+        self.assertEqual(item["sizeLabel"], "4 KB")
+        self.assertEqual(item["url"], "/api/outputs/demo.mp4")
+        self.assertIsInstance(item["mtime"], int)
+        # 只读回读：绝不回传任何密钥 / .env 内容
+        raw = json.dumps(body)
+        self.assertNotIn("sk-secret-value", raw)
+        self.assertNotIn("OPENAI_API_KEY", raw)
+        self.assertNotIn(".env", raw)
+
+    async def test_renders_helper_filters_and_raises(self) -> None:
+        # 纯函数层：非常规目录抛 OSError（由 handler 映射 500）
+        bad = Path(self._tmpdir.name) / "helper-not-a-dir"
+        bad.write_text("x", encoding="utf-8")
+        web_server.OUT_DIR = bad
+        with self.assertRaises(OSError):
+            web_server._scan_render_outputs()
+        # 字节数格式化口径
+        self.assertEqual(web_server._format_render_size(2048), "2 KB")
+        self.assertEqual(web_server._format_render_size(3 * 1024 * 1024), "3.0 MB")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 
