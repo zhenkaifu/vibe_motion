@@ -7,6 +7,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -347,6 +348,166 @@ async def handle_voice_keys(_request: web.Request) -> web.Response:
     # 免得前端在 health 之前调本接口时把 .env 里的 Key 误报成未配置。
     load_env(ROOT / ".env")
     return web.json_response(_voice_key_status())
+
+
+#: ``PUT /api/voice-keys`` 的写入目标（默认项目根 ``.env``；测试可整体替换）。
+VOICE_ENV_PATH: Path = ROOT / ".env"
+
+
+
+# ── 声音克隆 Key 写入（T16a-2）────────────────────────────────────────────────
+#: ``PUT /api/voice-keys`` 每个 Key 的最小长度（strip 之后）。
+VOICE_KEY_MIN_LENGTH = 8
+#: Key 值里不允许出现的字符：换行 / 引号 / 空白（否则会破坏 .env 行结构或注入新变量）。
+_VOICE_KEY_FORBIDDEN_CHARS = "\r\n\t \"'"
+
+#: 对 ``.env`` 的读写串行化，避免并发 PUT 互相覆盖（同进程内单写者）。
+_VOICE_ENV_LOCK = threading.Lock()
+
+
+def _resolve_voice_env_path(target: Path | str | None = None) -> Path:
+    """把 ``.env`` 路径规范化为绝对路径，并做越界/形态校验（防目录穿越）。
+
+    * 解析 ``..`` / 符号链接后必须是**仓库根目录下**的直接普通文件（不允许逃到仓库外，
+      也不允许落在 ``web/static`` 等对外可读目录里 —— 那等于把 Key 当静态资源发出去）；
+    * 目录已被占位（``.env`` 是个目录）等畸形状态 -> 抛 :class:`OSError`；
+    * 返回值永远是一个已规范化的绝对路径，调用方才可以安全地读写。
+    """
+    root = ROOT.resolve()
+    raw = Path(target) if target is not None else (root / ".env")
+    if not raw.is_absolute():
+        raw = root / raw
+    resolved = raw.resolve()
+
+    if resolved.parent != root:
+        raise OSError(f".env 路径非法（必须位于项目根目录）：{resolved.name}")
+    if resolved.name != ".env":
+        raise OSError(".env 路径非法（文件名必须为 .env）")
+    if resolved.exists() and not resolved.is_file():
+        raise OSError(f".env 路径被非普通文件占用：{resolved.name}")
+    return resolved
+
+
+def _upsert_env_assignment(env_path: Path, env_key: str, value: str) -> None:
+    """在 ``.env`` 中把 ``env_key`` 的值替换为 ``value``（不存在则追加一行）。
+
+    逐行处理：**其余行原样保留**（注释、空行、其他变量一字不改，换行符风格沿用原文）。
+    """
+    line_re = re.compile(
+        r"^\s*(?:export\s+)?" + re.escape(env_key) + r"\s*="
+    )
+    new_line = f"{env_key}={value}"
+
+    original = ""
+    if env_path.exists():
+        original = env_path.read_text(encoding="utf-8")
+    newline = "\r\n" if "\r\n" in original else "\n"
+    lines = original.splitlines()
+    replaced = False
+    for index, line in enumerate(lines):
+        if line_re.match(line):
+            lines[index] = new_line
+            replaced = True
+    if not replaced:
+        if lines and lines[-1].strip() == "":
+            lines.insert(len(lines) - 1, new_line)
+        else:
+            lines.append(new_line)
+
+    payload = newline.join(lines)
+    if payload and not payload.endswith(newline):
+        payload += newline
+
+    # 原子落盘：先写同目录临时文件再替换，避免半截 .env
+    tmp = env_path.with_name(env_path.name + ".writing")
+    try:
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, env_path)
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+async def handle_put_voice_key(request: web.Request) -> web.Response:
+    """PUT /api/voice-keys：把某个 Provider 的 Key 写入项目根 ``.env`` 并即时生效。
+
+    * ``provider`` 走 :data:`VOICE_KEY_PROVIDERS` **封闭白名单**校验，非法值 400；
+    * ``api_key`` strip 后为空或短于 :data:`VOICE_KEY_MIN_LENGTH` -> 400；
+    * 校验通过后逐行写入 ``.env``（保持其余内容不变）并同步 ``os.environ``；
+    * 响应只回 ``{provider, configured}`` 之类的布尔/白名单信息，
+      **绝不回传明文 Key，也不回传 .env 路径或文件内容**。
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        return _error("INVALID_JSON", "请求体必须是 JSON", 400)
+    if not isinstance(body, dict):
+        return _error("INVALID_JSON", "请求体必须是 JSON 对象", 400)
+
+    provider = body.get("provider")
+    provider_name = provider.strip() if isinstance(provider, str) else ""
+    if provider_name not in VOICE_KEY_PROVIDERS:
+        allowed = " / ".join(VOICE_KEY_PROVIDERS)
+        return _error(
+            "INVALID_PROVIDER",
+            f"不支持的 provider：仅允许 {allowed}",
+            400,
+            fields={"provider": f"必须是 {allowed} 之一"},
+        )
+    env_key = VOICE_KEY_PROVIDERS[provider_name]
+
+    raw_key = body.get("api_key")
+    if not isinstance(raw_key, str):
+        return _error(
+            "INVALID_API_KEY",
+            "api_key 必须是字符串",
+            400,
+            fields={"api_key": "api_key 必须是字符串"},
+        )
+    api_key = raw_key.strip()
+    if not api_key:
+        return _error(
+            "INVALID_API_KEY",
+            "api_key 不能为空",
+            400,
+            fields={"api_key": "请填写 API Key"},
+        )
+    if len(api_key) < VOICE_KEY_MIN_LENGTH:
+        return _error(
+            "INVALID_API_KEY",
+            f"api_key 过短：至少 {VOICE_KEY_MIN_LENGTH} 个字符",
+            400,
+            fields={"api_key": f"至少 {VOICE_KEY_MIN_LENGTH} 个字符"},
+        )
+    if any(ch in api_key for ch in _VOICE_KEY_FORBIDDEN_CHARS):
+        return _error(
+            "INVALID_API_KEY",
+            "api_key 不能包含空白、引号或换行字符",
+            400,
+            fields={"api_key": "不允许空白 / 引号 / 换行"},
+        )
+
+    try:
+        env_path = _resolve_voice_env_path(VOICE_ENV_PATH)
+    except OSError as exc:
+        return _error("ENV_PATH_INVALID", f".env 路径不可用：{exc}", 500)
+
+    def _write() -> None:
+        with _VOICE_ENV_LOCK:
+            _upsert_env_assignment(env_path, env_key, api_key)
+
+    try:
+        await asyncio.to_thread(_write)
+    except OSError as exc:
+        # 只回错误码与原因，绝不带出 .env 内容或 Key
+        return _error("ENV_WRITE_FAILED", f"写入 .env 失败：{exc.strerror or exc}", 500)
+
+    # 写盘成功后同步进程环境，让当前进程立即读到新 Key
+    os.environ[env_key] = api_key
+    return web.json_response({
+        "provider": provider_name,
+        "configured": _voice_key_configured(env_key),
+    })
 
 
 async def handle_health(_request: web.Request) -> web.Response:
@@ -2492,6 +2653,7 @@ def create_app() -> web.Application:
     app.router.add_get("/", handle_index)
     app.router.add_get("/api/health", handle_health)
     app.router.add_get("/api/voice-keys", handle_voice_keys)
+    app.router.add_put("/api/voice-keys", handle_put_voice_key)
     app.router.add_get("/api/themes", handle_list_themes)
     app.router.add_get("/api/bgm", handle_list_bgms)
     app.router.add_post("/api/bgm/upload", handle_upload_bgm)

@@ -2398,6 +2398,287 @@ class VoiceKeyStatusUnitTest(unittest.TestCase):
                 else:
                     os.environ[name] = value
 
+class VoiceKeysWriteEndpointTest(ServerHarness):
+    """``PUT /api/voice-keys`` 白名单校验与安全写入回归（T16a-2）。
+
+    覆盖点
+    ------
+    * 合法 provider + 合规 key → 200，``.env`` 对应键被写入、其余内容原样保留，
+      ``os.environ`` 同步生效（随后的 ``GET /api/voice-keys`` 对应项变 True）；
+    * provider 不在 ``VOICE_KEY_PROVIDERS`` 白名单 → 400 ``INVALID_PROVIDER``；
+    * ``api_key`` strip 后为空 / 短于最小长度 / 非字符串 → 400 ``INVALID_API_KEY``；
+    * 所有响应文本（成功与失败）都**不含 Key 明文**，也不含环境变量名 / ``.env`` 路径；
+    * ``.env`` 路径做规范化校验：逃出项目根 / 文件名被换成别的 / 被目录占位 → 拒绝。
+    """
+
+    ENV_KEYS = {
+        "fish_audio": "FISH_AUDIO_API_KEY",
+        "minimax": "MINIMAX_API_KEY",
+        "elevenlabs": "ELEVENLABS_API_KEY",
+    }
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self._env_backup = {name: os.environ.get(name) for name in self.ENV_KEYS.values()}
+        for name in self.ENV_KEYS.values():
+            os.environ.pop(name, None)
+        # .env 指向临时目录里的一份「仓库根」内文件：不碰真实仓库 .env
+        self.env_root = Path(self._tmpdir.name) / "repo_root"
+        self.env_root.mkdir(parents=True, exist_ok=True)
+        self.env_file = self.env_root / ".env"
+        self.env_file.write_text(
+            "# 注释行必须原样保留\n"
+            "DEEPSEEK_API_KEY=sk-deepseek-existing-value\n"
+            "\n"
+            "FISH_AUDIO_API_KEY=your_api_key\n"
+            "MINIMAX_API_KEY=\n",
+            encoding="utf-8",
+        )
+        self._orig_root = web_server.ROOT
+        self._orig_env_path = web_server.VOICE_ENV_PATH
+        web_server.ROOT = self.env_root
+        web_server.VOICE_ENV_PATH = self.env_file
+
+    async def asyncTearDown(self) -> None:
+        web_server.ROOT = self._orig_root
+        web_server.VOICE_ENV_PATH = self._orig_env_path
+        for name, value in self._env_backup.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        await super().asyncTearDown()
+
+    async def _put(self, payload: object) -> tuple[int, str]:
+        resp = await self.client.put("/api/voice-keys", json=payload)
+        raw = await resp.text()
+        return resp.status, raw
+
+    async def _get_status(self) -> dict:
+        with mock.patch.object(web_server, "load_env", lambda *a, **kw: None):
+            resp = await self.client.get("/api/voice-keys")
+        body = await resp.json()
+        self.assertEqual(resp.status, 200, f"GET /api/voice-keys 异常：{body}")
+        return body
+
+    # ------------------------------------------------------------------ #
+    # 写入成功路径
+    # ------------------------------------------------------------------ #
+    async def test_put_valid_provider_writes_env_and_get_turns_true(self) -> None:
+        sentinel = "sk-fish-put-endpoint-sentinel-8b31"
+        status, raw = await self._put({"provider": "fish_audio", "api_key": sentinel})
+        self.assertEqual(status, 200, raw)
+
+        # 响应绝不含明文 Key / 环境变量名 / 文件名
+        self.assertNotIn(sentinel, raw, "成功响应泄漏了 Key 明文")
+        self.assertNotIn("FISH_AUDIO_API_KEY", raw, "响应不应回传环境变量名")
+        self.assertNotIn(".env", raw, "响应不应回传 .env 路径")
+        body = json.loads(raw)
+        self.assertEqual(body.get("provider"), "fish_audio")
+        self.assertIs(body.get("configured"), True)
+        self.assertEqual(set(body), {"provider", "configured"})
+
+        # .env 对应行被替换，其余内容一字不改
+        content = self.env_file.read_text(encoding="utf-8")
+        self.assertIn(f"FISH_AUDIO_API_KEY={sentinel}", content)
+        self.assertNotIn("your_api_key", content)
+        self.assertIn("# 注释行必须原样保留", content)
+        self.assertIn("DEEPSEEK_API_KEY=sk-deepseek-existing-value", content)
+        self.assertIn("MINIMAX_API_KEY=\n", content)
+        self.assertNotIn("FISH_AUDIO_API_KEY=your_api_key", content)
+        # 注释 + 已有键的行数不被破坏（只替换，不新增行）
+        self.assertEqual(len(content.splitlines()), 5)
+
+        # os.environ 同步 → GET 回读对应项变 true
+        self.assertEqual(os.environ.get("FISH_AUDIO_API_KEY"), sentinel)
+        self.assertEqual(
+            await self._get_status(),
+            {"fish_audio": True, "minimax": False, "elevenlabs": False},
+        )
+
+    async def test_put_appends_missing_key_without_touching_others(self) -> None:
+        sentinel = "sk-elevenlabs-append-sentinel-5d92"
+        # .env 里原本没有 ELEVENLABS_API_KEY 行 → 应追加一行
+        self.assertNotIn("ELEVENLABS_API_KEY", self.env_file.read_text(encoding="utf-8"))
+
+        status, raw = await self._put({"provider": "elevenlabs", "api_key": sentinel})
+        self.assertEqual(status, 200, raw)
+        self.assertNotIn(sentinel, raw)
+
+        lines = self.env_file.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[-1], f"ELEVENLABS_API_KEY={sentinel}")
+        self.assertEqual(lines[0], "# 注释行必须原样保留")
+        self.assertEqual(lines[1], "DEEPSEEK_API_KEY=sk-deepseek-existing-value")
+        self.assertEqual(len(lines), 6)
+
+        self.assertEqual(os.environ.get("ELEVENLABS_API_KEY"), sentinel)
+        status_map = await self._get_status()
+        self.assertIs(status_map["elevenlabs"], True)
+        self.assertIs(status_map["fish_audio"], False)
+
+    async def test_put_overwrites_previous_key_value(self) -> None:
+        first = "sk-minimax-first-value-1a77"
+        second = "sk-minimax-second-value-2f0c"
+        self.assertEqual((await self._put({"provider": "minimax", "api_key": first}))[0], 200)
+        self.assertEqual((await self._put({"provider": "minimax", "api_key": second}))[0], 200)
+
+        content = self.env_file.read_text(encoding="utf-8")
+        self.assertIn(f"MINIMAX_API_KEY={second}", content)
+        self.assertNotIn(first, content, "旧值应被替换掉，而不是同时留两行")
+        # 只保留一行 MINIMAX_API_KEY（重复写入不产生重复行）
+        self.assertEqual(
+            sum(1 for line in content.splitlines() if line.startswith("MINIMAX_API_KEY=")), 1
+        )
+        self.assertEqual(os.environ.get("MINIMAX_API_KEY"), second)
+
+    async def test_put_strips_surrounding_whitespace(self) -> None:
+        sentinel = "sk-fish-strip-sentinel-77bd"
+        status, _raw = await self._put(
+            {"provider": "fish_audio", "api_key": f"  {sentinel}  "}
+        )
+        self.assertEqual(status, 200)
+        self.assertIn(f"FISH_AUDIO_API_KEY={sentinel}\n", self.env_file.read_text(encoding="utf-8"))
+        self.assertEqual(os.environ.get("FISH_AUDIO_API_KEY"), sentinel)
+
+    # ------------------------------------------------------------------ #
+    # provider 白名单
+    # ------------------------------------------------------------------ #
+    async def test_put_rejects_non_whitelisted_provider(self) -> None:
+        sentinel = "sk-should-not-be-written-cc41"
+        for bad_provider in (
+            "openai",
+            "deepseek",
+            "FISH_AUDIO",
+            "",
+            "   ",
+            "fish_audio/../../etc",
+            None,
+            123,
+            ["fish_audio"],
+        ):
+            status, raw = await self._put({"provider": bad_provider, "api_key": sentinel})
+            self.assertEqual(status, 400, f"非法 provider 应 400：{bad_provider!r} → {raw}")
+            body = json.loads(raw)
+            self.assertEqual(body.get("error"), "INVALID_PROVIDER", raw)
+            self.assertTrue(body.get("message"))
+            self.assertNotIn(sentinel, raw, "失败响应泄漏了 Key 明文")
+
+        # 被拒绝的请求不得写入 .env，也不得污染 os.environ
+        self.assertEqual(
+            self.env_file.read_text(encoding="utf-8"),
+            "# 注释行必须原样保留\n"
+            "DEEPSEEK_API_KEY=sk-deepseek-existing-value\n"
+            "\n"
+            "FISH_AUDIO_API_KEY=your_api_key\n"
+            "MINIMAX_API_KEY=\n",
+        )
+        for name in self.ENV_KEYS.values():
+            self.assertIsNone(os.environ.get(name))
+
+    # ------------------------------------------------------------------ #
+    # api_key 校验
+    # ------------------------------------------------------------------ #
+    async def test_put_rejects_empty_and_too_short_key(self) -> None:
+        cases = (
+            "sk-e",  # 4 字符：过短
+            "short",  # 5 字符：过短
+            "  short  ",  # strip 后仍过短
+        )
+        for bad_key in cases:
+            status, raw = await self._put({"provider": "fish_audio", "api_key": bad_key})
+            self.assertEqual(status, 400, f"过短 key 应 400：{bad_key!r} → {raw}")
+            body = json.loads(raw)
+            self.assertEqual(body.get("error"), "INVALID_API_KEY", raw)
+            self.assertNotIn("short", raw.replace("api_key", ""), raw)
+
+        # strip 后为空 / 缺失 / 类型错误
+        for bad_payload in (
+            {"provider": "fish_audio", "api_key": ""},
+            {"provider": "fish_audio", "api_key": "   \t\n "},
+            {"provider": "fish_audio"},
+            {"provider": "fish_audio", "api_key": None},
+            {"provider": "fish_audio", "api_key": 12345678},
+        ):
+            status, raw = await self._put(bad_payload)
+            self.assertEqual(status, 400, f"空/非法 key 应 400：{bad_payload!r} → {raw}")
+            self.assertEqual(json.loads(raw).get("error"), "INVALID_API_KEY", raw)
+
+        # 未写入任何内容
+        self.assertIn("FISH_AUDIO_API_KEY=your_api_key", self.env_file.read_text(encoding="utf-8"))
+        self.assertIsNone(os.environ.get("FISH_AUDIO_API_KEY"))
+
+    async def test_put_rejects_key_exactly_at_min_boundary_accepts_min(self) -> None:
+        min_len = web_server.VOICE_KEY_MIN_LENGTH
+        self.assertEqual(min_len, 8)
+        too_short = "k" * (min_len - 1)
+        status, _raw = await self._put({"provider": "minimax", "api_key": too_short})
+        self.assertEqual(status, 400)
+
+        exactly = "k" * min_len
+        status, raw = await self._put({"provider": "minimax", "api_key": exactly})
+        self.assertEqual(status, 200, raw)
+        self.assertIs(json.loads(raw).get("configured"), True)
+
+    async def test_put_rejects_key_with_newline_injection(self) -> None:
+        injected = "sk-fish-ok-value-1\nevil=1"
+        status, raw = await self._put({"provider": "fish_audio", "api_key": injected})
+        self.assertEqual(status, 400, raw)
+        self.assertEqual(json.loads(raw).get("error"), "INVALID_API_KEY")
+        content = self.env_file.read_text(encoding="utf-8")
+        self.assertNotIn("evil=1", content, ".env 不应被注入新变量")
+        self.assertIsNone(os.environ.get("FISH_AUDIO_API_KEY"))
+
+    async def test_put_rejects_non_json_body(self) -> None:
+        resp = await self.client.put(
+            "/api/voice-keys", data="not-json", headers={"Content-Type": "application/json"}
+        )
+        raw = await resp.text()
+        self.assertEqual(resp.status, 400, raw)
+        self.assertEqual(json.loads(raw).get("error"), "INVALID_JSON")
+
+    # ------------------------------------------------------------------ #
+    # .env 路径规范化 / 目录穿越
+    # ------------------------------------------------------------------ #
+    def test_resolve_env_path_blocks_traversal(self) -> None:
+        with self.assertRaises(OSError):
+            web_server._resolve_voice_env_path("../outside.env")
+        with self.assertRaises(OSError):
+            web_server._resolve_voice_env_path(self.env_root / "sub" / ".env")
+        with self.assertRaises(OSError):
+            web_server._resolve_voice_env_path(self.env_root / "other.env")
+        # 合法路径返回规范化绝对路径
+        self.assertEqual(
+            web_server._resolve_voice_env_path(self.env_file), self.env_file.resolve()
+        )
+        # 默认参数走 ROOT/.env
+        self.assertEqual(
+            web_server._resolve_voice_env_path(), (self.env_root / ".env").resolve()
+        )
+
+    def test_resolve_env_path_rejects_directory_occupying_dot_env(self) -> None:
+        bad_dir = self.env_root / ".env"
+        original = self.env_file
+        original.rename(self.env_root / ".env.keep")
+        bad_dir.mkdir()
+        try:
+            with self.assertRaises(OSError):
+                web_server._resolve_voice_env_path()
+        finally:
+            bad_dir.rmdir()
+            (self.env_root / ".env.keep").rename(original)
+
+    async def test_put_returns_semantic_error_when_env_path_invalid(self) -> None:
+        web_server.VOICE_ENV_PATH = self.env_root / "sub" / ".env"
+        status, raw = await self._put(
+            {"provider": "fish_audio", "api_key": "sk-fish-invalid-path-9c30"}
+        )
+        self.assertEqual(status, 500, raw)
+        body = json.loads(raw)
+        self.assertEqual(body.get("error"), "ENV_PATH_INVALID")
+        self.assertNotIn("sk-fish-invalid-path-9c30", raw)
+        self.assertIsNone(os.environ.get("FISH_AUDIO_API_KEY"))
+
+
 class FatalErrorFallbackStructureTest(unittest.TestCase):
     """``web/static/app.js`` 初始化兜底结构回归（T15a）。
 
