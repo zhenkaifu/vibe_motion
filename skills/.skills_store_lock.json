@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "skills": {
+    "@user_34b5d879/vibecoding-remotion": {
+      "name": "vibecoding知识大赏",
+      "zip_url": "https://api.skillhub.cn/api/v1/download?slug=vibecoding-remotion&namespace=user_34b5d879",
+      "source": "community",
+      "version": "1.0.0",
+      "namespace": {
+        "canonicalName": "@user_34b5d879/vibecoding-remotion",
+        "displayName": "user_34b5d879",
+        "handle": "user_34b5d879",
+        "publicSlug": "vibecoding-remotion"
+      },
+      "internalSlug": "vibecoding-remotion",
+      "publicSlug": "vibecoding-remotion",
+      "installDir": "/Users/fuzhenkai/Desktop/anything2explainer/skills/@user_34b5d879/vibecoding-remotion"
+    }
+  }
+}

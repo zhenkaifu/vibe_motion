@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BeatTemplate Studio · 音乐节拍科普视频模版工作台</title>
+  <link rel="stylesheet" href="/static/styles.css?v=5" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand" id="brandHome" role="button" tabindex="0">
+        <span class="brand-mark">◈</span>
+        <div>
+          <div class="brand-title">BEAT TEMPLATE STUDIO</div>
+          <div class="brand-sub">Anything2Explainer · 音乐节拍驱动的科普视频模版</div>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" aria-label="主导航">
+        <button class="nav-tab active" data-view="gallery">模版库</button>
+        <button class="nav-tab" data-view="creator">用音乐做模版</button>
+        <button class="nav-tab" data-view="extractor">从视频拆解</button>
+        <button class="nav-tab" data-view="skills">Skill 技能库 <span class="badge-count" id="skillsBadge">0</span></button>
+        <button class="nav-tab" data-view="workspace" id="navWorkspace">模版创作台</button>
+        <button class="nav-tab" data-view="history">生成记录 <span class="badge-count" id="jobsBadge">0</span></button>
+      </nav>
+
+      <div class="status-pills" id="healthPills">
+        <span class="pill pill-muted">检测环境中…</span>
+      </div>
+    </header>
+
+    <main class="main-content">
+      <!-- 1. 模版库 -->
+      <section class="view active" id="view-gallery">
+        <div class="hero-banner">
+          <div>
+            <div class="eyebrow">MUSIC-DRIVEN EXPLAINER TEMPLATES</div>
+            <h1>先锁住音乐节奏，再一键量产科普视频</h1>
+            <p class="hero-desc">
+              AI 自动分析背景音乐的 BPM、强拍与能量段落，把镜头切点、画面风格和字数预算固化为模版。
+              以后进入模版<strong>只需输入一个新主题</strong>，无需反复沟通，直接按节拍生成 1080p 黑金科普成片。
+            </p>
+          </div>
+          <div class="hero-actions">
+            <button class="btn btn-gold btn-lg" id="btnGoCreator">＋ 用音乐制作新模版</button>
+            <button class="btn btn-ghost btn-lg" id="btnGoExtractor">✦ 从参考视频提取模版 &amp; Skill</button>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <div class="filter-pills" id="genreFilters">
+            <button class="filter-pill active" data-genre="all">全部风格</button>
+          </div>
+          <div class="toolbar-meta" id="templateCountLabel">加载模版中…</div>
+        </div>
+
+        <div class="template-grid" id="templateGrid"></div>
+      </section>
+
+      <!-- 2. 用音乐制作新模版 -->
+      <section class="view" id="view-creator">
+        <div class="section-header">
+          <div>
+            <div class="eyebrow">STEP 1 & 2 · ANALYZE MUSIC & BUILD TEMPLATE</div>
+            <h2>用背景音乐制作可复用模版</h2>
+            <p class="muted">选一首内置风格 BGM 或上传自己的 MP3/WAV，AI 会提取真实 BPM、强拍与高潮段落，并结合你的主题方向生成专属模版。</p>
+          </div>
+        </div>
+
+        <div class="creator-layout">
+          <!-- 左侧：音乐选择与上传 -->
+          <div class="panel">
+            <div class="panel-title-row">
+              <h3>1. 选择或上传背景音乐</h3>
+              <span class="muted-sm" id="bgmCountText"></span>
+            </div>
+
+            <label class="upload-dropzone" id="uploadDropzone">
+              <input type="file" id="bgmFileInput" accept=".mp3,.wav,.m4a,.ogg,.flac,.aac,.mp4,.mov,.webm,.mkv,.m4v" hidden />
+              <div class="upload-icon">♪ / ✂</div>
+              <div class="upload-title">上传音乐 或 拖入视频分割纯伴奏</div>
+              <div class="upload-sub">支持音频（MP3/WAV/M4A）与视频（MP4/MOV/WebM/MKV），可自动剥离人声，提取纯伴奏后分析真实节拍</div>
+              <div class="upload-status hidden" id="uploadStatus">正在剥离人声并分析伴奏节拍…</div>
+            </label>
+
+            <div class="sep-options-bar">
+              <label class="toggle-inline">
+                <input type="checkbox" id="bgmSeparateCheckbox" checked />
+                <span>自动分割纯伴奏（去人声再分析）</span>
+              </label>
+              <select id="bgmSepEngineSelect" title="选择伴奏分离引擎">
+                <option value="auto">智能引擎（极速频谱 / Demucs）</option>
+                <option value="spectral">内置极速频谱去人声（约 2 秒）</option>
+                <option value="demucs" id="optDemucsEngine">Demucs AI 棚级分离（需安装）</option>
+              </select>
+            </div>
+
+            <div class="bgm-list" id="bgmList"></div>
+          </div>
+
+          <!-- 右侧：波形分析 + 主题方向表单 -->
+          <div class="panel">
+            <div class="panel-title-row">
+              <h3>2. 音乐节拍分析与模版设定</h3>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <button class="btn btn-ghost btn-sm" id="btnCreatorPlay">▶ 试听当前音乐</button>
+                <button class="btn btn-ghost btn-sm hidden" id="btnCreatorPlayOrig">⇄ 对比原音</button>
+              </div>
+            </div>
+
+            <div class="sep-note-banner hidden" id="creatorSepBanner"></div>
+
+            <div class="waveform-card" id="creatorWaveformCard">
+              <div class="waveform-header">
+                <div>
+                  <div class="waveform-title" id="creatorBgmTitle">请选择一首音乐</div>
+                  <div class="waveform-tags" id="creatorBgmTags"></div>
+                </div>
+                <div class="waveform-stats" id="creatorBgmStats"></div>
+              </div>
+              <div class="canvas-wrap">
+                <canvas id="creatorWaveformCanvas" width="760" height="150"></canvas>
+              </div>
+              <div class="section-legend" id="creatorSectionLegend"></div>
+            </div>
+
+            <form class="form-stack" id="createTemplateForm">
+              <div class="form-group">
+                <label for="topicDirectionInput">这类模版想做什么方向的主题？</label>
+                <input
+                  id="topicDirectionInput"
+                  type="text"
+                  placeholder="例如：硬核 AI 算法原理拆解 / 历史哲学故事 / 金融与心理学现象科普"
+                  required
+                />
+                <div class="chip-row">
+                  <button type="button" class="chip" data-fill-direction="AI 大模型与科技原理拆解">AI 与科技原理</button>
+                  <button type="button" class="chip" data-fill-direction="历史人物、哲学思想与人文脉络">历史与哲学</button>
+                  <button type="button" class="chip" data-fill-direction="心理学效应与大脑认知科普">心理学与大脑</button>
+                  <button type="button" class="chip" data-fill-direction="数学直觉、几何之美与物理定律">数学与物理</button>
+                </div>
+              </div>
+
+              <div class="form-row-3">
+                <div class="form-group">
+                  <label for="templateNameInput">模版名称（可选，留空由 AI 命名）</label>
+                  <input id="templateNameInput" type="text" placeholder="例如：赛博卡点 · 科技拆解" />
+                </div>
+                <div class="form-group">
+                  <label for="templateScenesSelect">镜头段落数</label>
+                  <select id="templateScenesSelect">
+                    <option value="">自动按音乐结构划分（约每 12 秒 1 幕）</option>
+                    <option value="4">4 幕（紧凑短片）</option>
+                    <option value="6">6 幕（标准节奏）</option>
+                    <option value="8">8 幕（快节奏 1.5 分钟）</option>
+                    <option value="10">10 幕（2 分钟长曲快剪）</option>
+                    <option value="12">12 幕（2.5-3 分钟长曲快剪）</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="templateLangSelect">默认语言</label>
+                  <select id="templateLangSelect">
+                    <option value="zh-CN">中文（普通话）</option>
+                    <option value="en-US">English (US)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label>默认视觉风格（可自由选择，或由音乐/参考视频动态匹配）</label>
+                <div class="theme-picker" id="creatorThemePicker"></div>
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-gold btn-lg" id="btnCreateTemplate">
+                  ✦ AI 分析音乐并生成模版
+                </button>
+                <span class="muted-sm" id="createTemplateHint">生成的模版将保存在本地，之后可无限次复用</span>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2.5 从参考视频拆解模版 + Skill（声音 + 剪辑 + 绘画技法） -->
+      <section class="view" id="view-extractor">
+        <div class="section-header">
+          <div>
+            <div class="eyebrow">VIDEO REVERSE-ENGINEERING · AUDIO + EDITING + DRAWING CRAFT</div>
+            <h2>从参考视频提取「模版 + 绘画与剪辑 Skill」</h2>
+            <p class="muted">
+              上传一条你喜欢的参考视频，或粘贴视频链接。AI 会同时拆解它的<strong>音轨节拍、真实切镜点、配色板与画面绘画技法（线条密度、留白、分层画法、动效规律）</strong>，
+              一次性生成可复用的「视频模版」和标准 <code>SKILL.md</code> 技能文件。
+            </p>
+          </div>
+        </div>
+
+        <div class="creator-layout">
+          <div class="panel">
+            <div class="panel-title-row">
+              <h3>1. 提供参考视频</h3>
+              <div class="mode-switch">
+                <button type="button" class="mode-btn active" data-extract-mode="upload">上传本地视频</button>
+                <button type="button" class="mode-btn" data-extract-mode="url">粘贴视频链接</button>
+              </div>
+            </div>
+
+            <form id="extractVideoForm" class="form-stack">
+              <div id="extractUploadBox">
+                <label class="upload-dropzone" id="videoDropzone">
+                  <input type="file" id="videoFileInput" accept=".mp4,.mov,.webm,.mkv,.m4v" hidden />
+                  <div class="upload-icon">▣</div>
+                  <div class="upload-title" id="videoFileLabel">点击或拖拽上传参考视频</div>
+                  <div class="upload-sub">支持 MP4 / MOV / WebM / MKV（最大 160MB），也可直接上传本项目 remotion/out 里的样片测试</div>
+                </label>
+              </div>
+
+              <div id="extractUrlBox" class="hidden">
+                <div class="form-group">
+                  <label for="videoUrlInput">参考视频链接（支持 B站 / YouTube / 直链 MP4）</label>
+                  <input id="videoUrlInput" type="text" placeholder="https://www.bilibili.com/video/... 或 https://.../demo.mp4" />
+                  <div class="muted-sm" id="ytDlpHint">检测链接解析环境…</div>
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label for="extractNotesInput">想重点学习它的哪些画面创作 / 绘画技术或风格？（可选）</label>
+                <input
+                  id="extractNotesInput"
+                  type="text"
+                  placeholder="例如：重点学习它的极简线条手绘感、高留白构图，以及踩着鼓点切镜的节奏"
+                />
+                <div class="chip-row">
+                  <button type="button" class="chip" data-fill-notes="重点学习它的极简手绘线条、大面积留白和渐进描边动画">手绘线条 + 高留白</button>
+                  <button type="button" class="chip" data-fill-notes="重点学习它的水彩晕染层次、暗黑电影光影和舒缓叙事构图">涂抹绘画 + 电影光影</button>
+                  <button type="button" class="chip" data-fill-notes="重点学习它的动态信息图节点连线、高密度快剪与强鼓点卡点">动态信息图 + 快剪卡点</button>
+                </div>
+              </div>
+
+              <div class="form-row-3">
+                <div class="form-group">
+                  <label for="extractTitleInput">产物名称（可选）</label>
+                  <input id="extractTitleInput" type="text" placeholder="留空自动命名" />
+                </div>
+                <div class="form-group">
+                  <label for="extractBgmSelect">模版背景音乐处理</label>
+                  <select id="extractBgmSelect">
+                    <option value="">默认：直接使用原视频提取音轨</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="extractScenesSelect">拆分幕数</label>
+                  <select id="extractScenesSelect">
+                    <option value="">自动按原片节奏划分</option>
+                    <option value="4">4 幕</option>
+                    <option value="5">5 幕</option>
+                    <option value="6">6 幕</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label>模版视觉风格（默认「智能动态匹配」，自动跟随参考视频色板；也可手动指定）</label>
+                <div class="theme-picker" id="extractorThemePicker"></div>
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-gold btn-lg" id="btnExtractVideo">
+                  ✦ 拆解视频：生成模版 + 绘画 Skill
+                </button>
+                <span class="muted-sm" id="extractStatusText">同时提取音轨节拍、切镜节奏、配色板与绘画技法</span>
+              </div>
+            </form>
+          </div>
+
+          <!-- 右侧：实时拆解结果面板 -->
+          <div class="panel" id="extractResultPanel">
+            <div class="empty-state" id="extractResultEmpty" style="padding:48px 20px;border:none;background:transparent">
+              <div class="empty-icon">✦</div>
+              <h3>拆解结果将在这里呈现</h3>
+              <p class="muted">上传参考视频或粘贴链接后，这里会展示抽帧画面、主色板、切镜与节拍重合度、学到的 SVG 绘画技法，以及可直接下载的 <code>SKILL.md</code>。</p>
+            </div>
+
+            <div id="extractResultBody" class="hidden">
+              <div class="panel-title-row">
+                <div>
+                  <div class="eyebrow">EXTRACTION COMPLETE</div>
+                  <h3 id="exResTitle">拆解结果</h3>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <a class="btn btn-ghost btn-sm" id="exResDownloadSkill" download>↓ 下载 SKILL.md</a>
+                  <button class="btn btn-gold btn-sm" id="exResEnterWorkspace">立即用此模版创作 →</button>
+                </div>
+              </div>
+
+              <div class="keyframes-grid" id="exResKeyframes"></div>
+              <div class="palette-row" id="exResPalette"></div>
+              <div class="card-stats" id="exResStats" style="margin:12px 0"></div>
+
+              <div class="craft-box" id="exResCraftBox"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2.8 Skill 技能库 -->
+      <section class="view" id="view-skills">
+        <div class="section-header">
+          <div>
+            <div class="eyebrow">REUSABLE DRAWING &amp; PACING SKILLS</div>
+            <h2>Skill 技能库（标准 SKILL.md）</h2>
+            <p class="muted">从参考视频提炼出的画面创作技法、构图留白与剪辑卡点规范。可在「模版创作台」自由挂载到任意模版，也可下载给其他 AI Agent 使用。</p>
+          </div>
+          <button class="btn btn-gold btn-sm" id="btnSkillsToExtractor">＋ 从参考视频提取新 Skill</button>
+        </div>
+        <div class="skills-grid" id="skillsGrid"></div>
+      </section>
+
+      <!-- 3. 模版创作台（进入模版直接填主题出片） -->
+      <section class="view" id="view-workspace">
+        <div id="workspaceEmpty" class="empty-state">
+          <div class="empty-icon">◈</div>
+          <h3>还没有选定模版</h3>
+          <p class="muted">请先在「模版库」点选一个音乐模版，或去「用音乐做模版」创建一个新模版。</p>
+          <button class="btn btn-gold" id="btnEmptyToGallery">去模版库选择</button>
+        </div>
+
+        <div id="workspaceActive" class="hidden">
+          <div class="workspace-header">
+            <div>
+              <div class="eyebrow" id="wsCategory">MUSIC TEMPLATE WORKSPACE</div>
+              <h2 id="wsTitle">模版名称</h2>
+              <p class="muted" id="wsDescription"></p>
+            </div>
+            <div class="workspace-header-actions">
+              <button class="btn btn-ghost" id="btnWsPlay">▶ 试听模版 BGM</button>
+              <button class="btn btn-ghost" id="btnWsBack">← 切换模版</button>
+            </div>
+          </div>
+
+          <!-- 锁定模版的波形与节拍槽位 -->
+          <div class="panel workspace-music-panel">
+            <div class="panel-title-row">
+              <h3>已锁定的音乐节拍结构（无需再与 AI 沟通节奏与画风）</h3>
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <div class="waveform-stats" id="wsBgmStats"></div>
+                <div class="inline-swap">
+                  <select id="wsSwapBgmSelect" title="一键替换为免版权或其他 BGM，保留原有画风与 Skill"></select>
+                  <button type="button" class="btn btn-ghost btn-sm" id="btnWsSwapBgm">替换 BGM</button>
+                </div>
+              </div>
+            </div>
+            <div class="canvas-wrap">
+              <canvas id="wsWaveformCanvas" width="1080" height="130"></canvas>
+            </div>
+            <div class="slots-strip" id="wsSlotsStrip"></div>
+          </div>
+
+          <!-- 直接填主题出片表单 -->
+          <div class="panel generate-panel">
+            <form id="generateForm">
+              <div class="form-group" style="margin-bottom:18px">
+                <label>选择视频动画视觉风格（可随时自由切换「黑金电影 / 科技蓝青 / 暖纸报刊 / 霓虹 / 极简白」，或选「智能动态匹配」）：</label>
+                <div class="theme-picker" id="wsThemePicker"></div>
+              </div>
+
+              <div class="generate-main-row">
+                <div class="form-group flex-1">
+                  <label for="newTopicInput">输入你想做的新视频主题，直接按上方音乐节拍出片：</label>
+                  <input
+                    id="newTopicInput"
+                    type="text"
+                    class="input-hero"
+                    placeholder="例如：用通俗语言解释为什么 Transformer 能理解上下文 / 为什么多巴胺让人上瘾"
+                    required
+                  />
+                </div>
+                <button type="submit" class="btn btn-gold btn-xl" id="btnGenerateVideo">
+                  ▶ 按此模版直接生成
+                </button>
+              </div>
+
+              <div class="generate-sub-row">
+                <div class="chip-row">
+                  <span class="muted-sm">试试这些主题：</span>
+                  <button type="button" class="chip" data-fill-topic="用通俗语言解释 RAG 为什么能减少大模型幻觉">RAG 减少幻觉</button>
+                  <button type="button" class="chip" data-fill-topic="为什么量子纠缠看起来像超光速却不能传信息">量子纠缠直觉</button>
+                  <button type="button" class="chip" data-fill-topic="用三分钟讲懂什么是复利与指数增长">复利与指数增长</button>
+                  <button type="button" class="chip" data-fill-topic="道德经里的无为而治到底在讲什么">无为而治</button>
+                </div>
+
+                <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
+                  <div class="inline-skill-pick">
+                    <label for="wsSkillSelect" class="muted-sm">挂载 Skill：</label>
+                    <select id="wsSkillSelect"></select>
+                  </div>
+                  <label class="toggle-inline" title="仅生成分镜、配音与强拍对齐时间轴，跳过耗时的 Remotion 视频渲染，便于几秒内快速验证卡点">
+                    <input type="checkbox" id="skipRenderCheckbox" />
+                    <span>快速预览模式（跳过 MP4 渲染）</span>
+                  </label>
+                </div>
+              </div>
+            </form>
+          </div>
+
+          <!-- 实时生成进度 & 成片播放区 -->
+          <div class="panel hidden" id="jobMonitorPanel">
+            <div class="panel-title-row">
+              <h3 id="jobMonitorTitle">正在生成视频…</h3>
+              <span class="status-badge" id="jobStatusBadge">进行中</span>
+            </div>
+
+            <div class="progress-track">
+              <div class="progress-fill" id="jobProgressFill" style="width: 0%"></div>
+            </div>
+            <div class="progress-meta">
+              <span id="jobProgressMsg">准备中…</span>
+              <span id="jobProgressPct">0%</span>
+            </div>
+
+            <div class="result-grid hidden" id="jobResultArea">
+              <div class="video-stage hidden" id="jobVideoStage">
+                <video id="jobVideoPlayer" controls playsinline></video>
+                <div class="video-actions">
+                  <div class="muted-sm" id="jobVideoMeta"></div>
+                  <a class="btn btn-gold btn-sm" id="jobDownloadLink" download>↓ 下载 1080p MP4</a>
+                </div>
+              </div>
+              <div class="scenes-timeline" id="jobScenesList"></div>
+            </div>
+
+            <details class="log-drawer" open>
+              <summary>实时管线日志</summary>
+              <div class="log-list" id="jobLogsList"></div>
+            </details>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. 生成记录 -->
+      <section class="view" id="view-history">
+        <div class="section-header">
+          <div>
+            <div class="eyebrow">RENDER HISTORY</div>
+            <h2>历史生成记录与成片</h2>
+            <p class="muted">所有通过音乐模版生成的视频与节拍分镜都会保存在本地，随时回放或下载。</p>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="btnRefreshJobs">↻ 刷新列表</button>
+        </div>
+
+        <div class="history-list" id="historyList"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 全局隐藏音频播放器（用于试听 BGM 并驱动波形游标） -->
+  <audio id="globalAudio" preload="metadata"></audio>
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="/static/app.js?v=4"></script>
+</body>
+</html>

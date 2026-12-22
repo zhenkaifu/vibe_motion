@@ -1,0 +1,759 @@
+{
+ "voice": "Microsoft Huihui (SAPI5 离线占位，后期替换真人配音)",
+ "beat": 0.5108,
+ "first_beat": 0.4876,
+ "montage": {
+  "start": 0.0,
+  "end": 13.2576
+ },
+ "segments": [
+  {
+   "id": "p1",
+   "year": "1993",
+   "age": "",
+   "event": "你出生在一个没有手机的年代",
+   "en": "Born Before the Age of Phones",
+   "gold": false,
+   "audio": "audio/p1.wav",
+   "start": 13.2576,
+   "end": 24.4952,
+   "speech": 10.074,
+   "lines": [
+    {
+     "t": 17.344,
+     "text": "家里最值钱的电器，是大屁股电视机。"
+    },
+    {
+     "t": 20.9196,
+     "text": "你的第一张照片，要等一个星期才洗出来。"
+    }
+   ],
+   "shots": [
+    {
+     "start": 17.344,
+     "texts": [
+      "家里最值钱的电器，是大屁股电视机"
+     ],
+     "end": 20.9196,
+     "layout": "lead",
+     "focus": 0,
+     "pos": "center"
+    },
+    {
+     "start": 20.9196,
+     "texts": [
+      "你的第一张照片，要等一个星期才洗出来"
+     ],
+     "end": 24.4952,
+     "layout": "quote",
+     "focus": 1,
+     "pos": "center"
+    }
+   ],
+   "card": {
+    "kicker": "90 后年代志 · CHRONICLE",
+    "title": "1993",
+    "subtitle": "你出生在一个没有手机的年代",
+    "en": "Born Before the Age of Phones",
+    "gold": false
+   }
+  },
+  {
+   "id": "p2",
+   "year": "1997",
+   "age": "",
+   "event": "香港回归，举国同庆",
+   "en": "Hong Kong's Return",
+   "gold": false,
+   "audio": "audio/p2.wav",
+   "start": 25.006,
+   "end": 35.7328,
+   "speech": 8.232,
+   "lines": [
+    {
+     "t": 28.5816,
+     "text": "香港回归那晚，大人们都很开心。"
+    },
+    {
+     "t": 32.1572,
+     "text": "第二年发大水，水漫过了膝盖。"
+    }
+   ],
+   "shots": [
+    {
+     "start": 28.5816,
+     "texts": [
+      "香港回归那晚，大人们都很开心"
+     ],
+     "end": 32.28049655172414,
+     "layout": "lead",
+     "focus": 0,
+     "pos": "center"
+    },
+    {
+     "start": 32.28049655172414,
+     "texts": [
+      "第二年发大水，水漫过了膝盖"
+     ],
+     "end": 35.7328,
+     "layout": "quote",
+     "focus": 0,
+     "key": true,
+     "pos": "center"
+    }
+   ],
+   "card": {
+    "kicker": "90 后年代志 · CHRONICLE",
+    "title": "1997",
+    "subtitle": "香港回归，举国同庆",
+    "en": "Hong Kong's Return",
+    "gold": false
+   }
+  },
+  {
+   "id": "p3",
+   "year": "1999",
+   "age": "",
+   "event": "千禧年，等一只千年虫",
+   "en": "Y2K Countdown",
+   "gold": false,
+   "audio": "audio/p3.wav",
+   "start": 36.2436,
+   "end": 47.4812,
+   "speech": 9.021,
+   "lines": [
+    {
+     "t": 39.8192,
+     "text": "大人说，电脑里有只「千年虫」。"
+    },
+    {
+     "t": 43.3948,
+     "text": "结果什么都没发生，只有烟花和钟声。"
+    }
+   ],
+   "shots": [
+    {
+     "start": 39.8192,
+     "texts": [
+      "大人说，电脑里有只「千年虫」"
+     ],
+     "end": 43.3948,
+     "layout": "lead",
+     "focus": 0,
+     "pos": "center"
+    },
+    {
+     "start": 43.3948,
+     "texts": [
+      "结果什么都没发生，只有烟花和钟声"
+     ],
+     "end": 47.4812,
+     "layout": "quote",
+     "focus": 1,
+     "kind": "card",
+     "cardTitle": "结果什么都没发生，只有烟花和钟声",
+     "pos": "center"
+    }
+   ],
+   "card": {
+    "kicker": "90 后年代志 · CHRONICLE",
+    "title": "1999",
+    "subtitle": "千禧年，等一只千年虫",
+    "en": "Y2K Countdown",
+    "gold": false
+   }
+  },
+  {
+   "id": "p4",
+   "year": "2001",
+   "age": "",
+   "event": "北京申奥成功",
+   "en": "Beijing Wins the Bid",
+   "gold": false,
+   "audio": "audio/p4.wav",
+   "start": 47.992,
+   "end": 58.7188,
+   "speech": 9.547,
+   "lines": [
+    {
+     "t": 51.5676,
+     "text": "萨马兰奇念出「北京」，整条街都在喊。"
+    },
+    {
+     "t": 55.1432,
+     "text": "你被爸爸扛在肩上，跟着人群鼓掌。"
+    }
+   ],
+   "shots": [
+    {
+     "start": 51.5676,
+     "texts": [
+      "萨马兰奇念出「北京」，整条街都在喊",
+      "你被爸爸扛在肩上，跟着人群鼓掌"
+     ],
+     "end": 58.7188,
+     "layout": "lead",
+     "focus": 0,
+     "pos": "center"
+    }
+   ],
+   "card": {
+    "kicker": "90 后年代志 · CHRONICLE",
+    "title": "2001",
+    "subtitle": "北京申奥成功",
+    "en": "Beijing Wins the Bid",
+    "gold": false
+   }
+  },
+  {
+   "id": "p5",
+   "year": "2003",
+   "age": "",
+   "event": "非典，最长的假期",
+   "en": "The SARS Spring",
+   "gold": false,
+   "audio": "audio/p5.wav",
+   "start": 59.2296,
+   "end": 69.9564,
+   "speech": 7.705,
+   "lines": [
+    {
+     "t": 62.8052,
+     "text": "那年春天，你第一次戴上口罩。"
+    },
+    {
+     "t": 66.3808,
+     "text": "放了有生以来最长的一个假。"
+    }
+   ],
+   "shots": [
+    {
+     "start": 62.8052,
+     "texts": [
+      "那年春天，你第一次戴上口罩"
+     ],
+     "end": 66.51322962962963,
+     "layout": "lead",
+     "focus": 0,
+     "pos": "center"
+    },
+    {
+     "start": 66.51322962962963,
+     "texts": [
+      "放了有生以来最长的一个假"
+     ],
+     "end": 69.9564,
+     "layout": "quote",
+     "focus": 0,
+     "key": true,
+     "pos": "center"
+    }
+   ],
+   "card": {
+    "kicker": "90 后年代志 · CHRONICLE",
+    "title": "2003",
+    "subtitle": "非典，最长的假期",
+    "en": "The SARS Spring",
+    "gold": false
+   }
+  },
+  {
+   "id": "p6",
+   "year": "2004",
+   "age": "",
+   "event": "刘翔，12 秒 88",
+   "en": "Liu Xiang, 12.88 Seconds",
+   "gold": false,
+   "audio": "audio/p6.wav",
+   "start": 70.4672,
+   "end": 80.6832,
+   "speech": 9.021,
+   "lines": [
+    {
+     "t": 74.0428,
+     "text": "12 秒 88，刘翔冲过终点。"
+    },
+    {
+     "t": 77.6184,
+     "text": "全校停课看直播，欢呼声掀翻了房顶。"
+    }
+   ],
+   "shots": [
+    {
+     "start": 74.0428,
+     "texts": [
+      "12 秒 88，刘翔冲过终点"
+     ],
+     "end": 77.6184,
+     "layout": "lead",
+     "focus": 0,
+     "pos": "center"
+    },
+    {
+     "start": 77.6184,
+     "texts": [
+      "全校停课看直播，欢呼声掀翻了房顶"
+     ],
+     "end": 80.6832,
+     "layout": "quote",
+     "focus": 1,
+     "pos": "center"
+    }
+   ],
+   "card": {
+    "kicker": "90 后年代志 · CHRONICLE",
+    "title": "2004",
+    "subtitle": "刘翔，12 秒 88",
+    "en": "Liu Xiang, 12.88 Seconds",
+    "gold": false
+   }
+  },
+  {
+   "id": "p7",
+   "year": "2008",
+   "age": "",
+   "event": "汶川与北京奥运",
+   "en": "Wenchuan & the Olympics",
+   "gold": false,
+   "audio": "audio/p7.wav",
+   "start": 81.194,
+   "end": 96.0072,
+   "speech": 12.705,
+   "lines": [
+    {
+     "t": 84.7696,
+     "text": "5 月 12 日，课桌晃了。"
+    },
+    {
+     "t": 88.3452,
+     "text": "那是你第一次，懂得「悲伤」的分量。"
+    },
+    {
+     "t": 91.9208,
+     "text": "8 月 8 日，北京，欢迎你。"
+    }
+   ],
+   "shots": [
+    {
+     "start": 84.7696,
+     "texts": [
+      "5 月 12 日，课桌晃了"
+     ],
+     "end": 88.3452,
+     "layout": "title",
+     "focus": 0,
+     "pos": "center"
+    },
+    {
+     "start": 88.3452,
+     "texts": [
+      "那是你第一次，懂得「悲伤」的分量"
+     ],
+     "end": 91.9208,
+     "layout": "em",
+     "focus": 1,
+     "pos": "center"
+    },
+    {
+     "start": 91.9208,
+     "texts": [
+      "8 月 8 日，北京，欢迎你"
+     ],
+     "end": 96.0072,
+     "layout": "quote",
+     "focus": 2,
+     "kind": "card",
+     "cardTitle": "8 月 8 日，北京，欢迎你",
+     "pos": "center"
+    }
+   ],
+   "card": {
+    "kicker": "90 后年代志 · CHRONICLE",
+    "title": "2008",
+    "subtitle": "汶川与北京奥运",
+    "en": "Wenchuan & the Olympics",
+    "gold": false
+   }
+  },
+  {
+   "id": "p8",
+   "year": "2009",
+   "age": "",
+   "event": "QQ 偷菜年代",
+   "en": "Days of QQ Farm",
+   "gold": false,
+   "audio": "audio/p8.wav",
+   "start": 96.518,
+   "end": 103.6692,
+   "speech": 6.389,
+   "lines": [
+    {
+     "t": 100.6044,
+     "text": "你有了第一个 QQ 号，夜里定闹钟「偷菜」。"
+    }
+   ],
+   "shots": [
+    {
+     "start": 100.6044,
+     "texts": [
+      "你有了第一个 QQ 号，夜里定闹钟「偷菜」"
+     ],
+     "end": 103.6692,
+     "layout": "lead",
+     "focus": 0,
+     "pos": "center"
+    }
+   ],
+   "card": {
+    "kicker": "90 后年代志 · CHRONICLE",
+    "title": "2009",
+    "subtitle": "QQ 偷菜年代",
+    "en": "Days of QQ Farm",
+    "gold": false
+   }
+  },
+  {
+   "id": "p9",
+   "year": "2010",
+   "age": "",
+   "event": "上海世博会",
+   "en": "Shanghai Expo",
+   "gold": false,
+   "audio": "audio/p9.wav",
+   "start": 104.18,
+   "end": 114.396,
+   "speech": 9.284,
+   "lines": [
+    {
+     "t": 107.7556,
+     "text": "世博会的队伍，排了六个小时。"
+    },
+    {
+     "t": 111.3312,
+     "text": "你发誓再也不排队了，后来还是排了通宵。"
+    }
+   ],
+   "shots": [
+    {
+     "start": 107.7556,
+     "texts": [
+      "世博会的队伍，排了六个小时"
+     ],
+     "end": 111.3312,
+     "layout": "title",
+     "focus": 0,
+     "pos": "center"
+    },
+    {
+     "start": 111.3312,
+     "texts": [
+      "你发誓再也不排队了，后来还是排了通宵"
+     ],
+     "end": 114.396,
+     "layout": "quote",
+     "focus": 1,
+     "pos": "center"
+    }
+   ],
+   "card": {
+    "kicker": "90 后年代志 · CHRONICLE",
+    "title": "2010",
+    "subtitle": "上海世博会",
+    "en": "Shanghai Expo",
+    "gold": false
+   }
+  },
+  {
+   "id": "p10",
+   "year": "2012",
+   "age": "",
+   "event": "世界末日没有来",
+   "en": "The Apocalypse Never Came",
+   "gold": false,
+   "audio": "audio/p10.wav",
+   "start": 114.9068,
+   "end": 126.1444,
+   "speech": 8.495,
+   "lines": [
+    {
+     "t": 118.4824,
+     "text": "传说 12 月 21 日是世界末日。"
+    },
+    {
+     "t": 122.058,
+     "text": "原来最不缺的，就是明天。"
+    }
+   ],
+   "shots": [
+    {
+     "start": 118.4824,
+     "texts": [
+      "传说 12 月 21 日是世界末日"
+     ],
+     "end": 122.058,
+     "layout": "lead",
+     "focus": 0,
+     "pos": "center"
+    },
+    {
+     "start": 122.058,
+     "texts": [
+      "原来最不缺的，就是明天"
+     ],
+     "end": 126.1444,
+     "layout": "quote",
+     "focus": 1,
+     "kind": "card",
+     "cardTitle": "原来最不缺的，就是明天",
+     "pos": "left"
+    }
+   ],
+   "card": {
+    "kicker": "90 后年代志 · CHRONICLE",
+    "title": "2012",
+    "subtitle": "世界末日没有来",
+    "en": "The Apocalypse Never Came",
+    "gold": false
+   }
+  },
+  {
+   "id": "p11",
+   "year": "2013",
+   "age": "",
+   "event": "4G 来了",
+   "en": "4G Arrives",
+   "gold": false,
+   "audio": "audio/p11.wav",
+   "start": 126.6552,
+   "end": 133.2308,
+   "speech": 2.968,
+   "lines": [
+    {
+     "t": 130.2308,
+     "text": "世界一下子变快了。"
+    }
+   ],
+   "shots": [
+    {
+     "start": 130.2308,
+     "texts": [
+      "世界一下子变快了"
+     ],
+     "end": 133.2308,
+     "layout": "title",
+     "focus": 0,
+     "pos": "center"
+    }
+   ],
+   "card": {
+    "kicker": "90 后年代志 · CHRONICLE",
+    "title": "2013",
+    "subtitle": "4G 来了",
+    "en": "4G Arrives",
+    "gold": false
+   }
+  },
+  {
+   "id": "p12",
+   "year": "2016",
+   "age": "",
+   "event": "直播元年",
+   "en": "The Year of Livestreaming",
+   "gold": false,
+   "audio": "audio/p12.wav",
+   "start": 133.8064,
+   "end": 144.0224,
+   "speech": 9.021,
+   "lines": [
+    {
+     "t": 137.382,
+     "text": "同学在直播间唱歌，说这叫「创业」。"
+    },
+    {
+     "t": 140.9576,
+     "text": "你抱着手机，不知不觉刷到天亮。"
+    }
+   ],
+   "shots": [
+    {
+     "start": 137.382,
+     "texts": [
+      "同学在直播间唱歌，说这叫「创业」",
+      "你抱着手机，不知不觉刷到天亮"
+     ],
+     "end": 144.0224,
+     "layout": "lead",
+     "focus": 0,
+     "pos": "center"
+    }
+   ],
+   "card": {
+    "kicker": "90 后年代志 · CHRONICLE",
+    "title": "2016",
+    "subtitle": "直播元年",
+    "en": "The Year of Livestreaming",
+    "gold": false
+   }
+  },
+  {
+   "id": "p13",
+   "year": "2020",
+   "age": "",
+   "event": "口罩三年",
+   "en": "Three Years of Masks",
+   "gold": false,
+   "audio": "audio/p13.wav",
+   "start": 144.5332,
+   "end": 155.7708,
+   "speech": 6.653,
+   "lines": [
+    {
+     "t": 148.1088,
+     "text": "口罩成了随身物品。"
+    },
+    {
+     "t": 151.6844,
+     "text": "计划好的事，随时可能被改掉。"
+    }
+   ],
+   "shots": [
+    {
+     "start": 148.1088,
+     "texts": [
+      "口罩成了随身物品"
+     ],
+     "end": 151.6844,
+     "layout": "title",
+     "focus": 0,
+     "pos": "center"
+    },
+    {
+     "start": 151.6844,
+     "texts": [
+      "计划好的事，随时可能被改掉"
+     ],
+     "end": 155.7708,
+     "layout": "quote",
+     "focus": 1,
+     "kind": "card",
+     "cardTitle": "计划好的事，随时可能被改掉",
+     "pos": "center"
+    }
+   ],
+   "card": {
+    "kicker": "90 后年代志 · CHRONICLE",
+    "title": "2020",
+    "subtitle": "口罩三年",
+    "en": "Three Years of Masks",
+    "gold": false
+   }
+  },
+  {
+   "id": "p14",
+   "year": "2024",
+   "age": "",
+   "event": "AI 元年",
+   "en": "The Year of AI",
+   "gold": true,
+   "audio": "audio/p14.wav",
+   "start": 156.2816,
+   "end": 168.03,
+   "speech": 9.811,
+   "lines": [
+    {
+     "t": 159.8572,
+     "text": "AI 秒回你的一切，从不抱怨。"
+    },
+    {
+     "t": 163.9436,
+     "text": "可是大家没有喜悦，反而都在担心失去工作。"
+    }
+   ],
+   "shots": [
+    {
+     "start": 159.8572,
+     "texts": [
+      "AI 秒回你的一切，从不抱怨"
+     ],
+     "end": 163.9436,
+     "layout": "lead",
+     "focus": 0,
+     "pos": "center"
+    },
+    {
+     "start": 163.9436,
+     "texts": [
+      "可是大家没有喜悦，反而都在担心失去工作"
+     ],
+     "end": 168.03,
+     "layout": "quote",
+     "focus": 1,
+     "kind": "card",
+     "cardTitle": "可是大家没有喜悦，反而都在担心失去工作",
+     "pos": "center"
+    }
+   ],
+   "card": {
+    "kicker": "90 后年代志 · CHRONICLE",
+    "title": "2024",
+    "subtitle": "AI 元年",
+    "en": "The Year of AI",
+    "gold": true
+   }
+  },
+  {
+   "id": "p15",
+   "year": "现在",
+   "age": "",
+   "event": "90 后，三十岁上下了",
+   "en": "The Post-90s, Around Thirty",
+   "gold": false,
+   "audio": "audio/p15.wav",
+   "start": 168.5408,
+   "end": 179.2676,
+   "speech": 7.705,
+   "lines": [
+    {
+     "t": 172.1164,
+     "text": "有一天，你也会追着孩子喂饭，"
+    },
+    {
+     "t": 175.692,
+     "text": "就像当年，外婆追着你喂饭。"
+    }
+   ],
+   "shots": [
+    {
+     "start": 172.1164,
+     "texts": [
+      "有一天，你也会追着孩子喂饭"
+     ],
+     "end": 175.82442962962963,
+     "layout": "lead",
+     "focus": 0,
+     "pos": "center"
+    },
+    {
+     "start": 175.82442962962963,
+     "texts": [
+      "就像当年，外婆追着你喂饭"
+     ],
+     "end": 179.2676,
+     "layout": "quote",
+     "focus": 0,
+     "key": true,
+     "pos": "center"
+    }
+   ],
+   "card": {
+    "kicker": "90 后年代志 · CHRONICLE",
+    "title": "现在",
+    "subtitle": "90 后，三十岁上下了",
+    "en": "The Post-90s, Around Thirty",
+    "gold": false
+   }
+  }
+ ],
+ "end_card": 180.8,
+ "total": 183.8
+}
