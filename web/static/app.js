@@ -4892,6 +4892,12 @@ const VOICE_KEY_CONFIGURED_TEXT = '已配置';
 const VOICE_KEY_MISSING_TEXT = '未配置';
 /** 读取失败时的徽标文案：与「未配置」严格区分，避免把故障误报成「Key 丢了」。 */
 const VOICE_KEY_FAILED_TEXT = '读取失败';
+/** 保存成功 / 失败的提示文案前缀（T16b-2：保存交互必须给出可读中文提示）。 */
+const VOICE_KEY_SAVE_OK_TEXT = '保存成功';
+const VOICE_KEY_SAVE_FAILED_TEXT = '保存失败';
+/** 每行密码输入框 / 保存按钮的 id 前缀（与白名单 Provider 一一对应）。 */
+const VOICE_KEY_INPUT_PREFIX = 'ip-profile-voice-key-input-';
+const VOICE_KEY_SAVE_PREFIX = 'ip-profile-voice-key-save-';
 
 /**
  * Key 配置状态：``status`` 里只存布尔值，永远不存 Key 明文。
@@ -4947,7 +4953,7 @@ function vkEnsureKeyPanel() {
 
     const hint = document.createElement('div');
     hint.className = 'muted-sm pi-voice-key-hint';
-    hint.textContent = '以下状态由服务端回读，只显示是否已配置，绝不回显 Key 明文。';
+    hint.textContent = '状态由服务端回读，只显示是否已配置；填写后可保存，输入框不回显已有 Key。';
     panel.appendChild(hint);
 
     // 三行 Provider：状态徽标 + 状态文案（输入框 / 保存按钮留给后续任务）。
@@ -4971,6 +4977,26 @@ function vkEnsureKeyPanel() {
       state.className = 'muted-sm pi-voice-key-state';
       state.textContent = '状态未知（打开弹窗后自动刷新）';
       row.appendChild(state);
+
+      // 每行补全：密码型输入框（type=password，值绝不回显）+ 保存按钮。
+      const input = document.createElement('input');
+      input.id = `${VOICE_KEY_INPUT_PREFIX}${provider.key}`;
+      input.type = 'password';
+      input.className = 'pi-input pi-voice-key-input';
+      input.autocomplete = 'off';
+      input.spellcheck = false;
+      input.placeholder = `${provider.label} API Key（保存后不回显）`;
+      input.setAttribute('aria-label', `${provider.label} API Key`);
+      row.appendChild(input);
+
+      const save = document.createElement('button');
+      save.id = `${VOICE_KEY_SAVE_PREFIX}${provider.key}`;
+      save.type = 'button';
+      save.className = 'btn btn-gold btn-sm pi-voice-key-save';
+      save.textContent = '保存';
+      save.dataset.provider = provider.key;
+      save.addEventListener('click', () => { vkSaveProviderKey(provider.key); });
+      row.appendChild(save);
 
       panel.appendChild(row);
     });
@@ -5112,6 +5138,97 @@ async function vkRefreshKeyStatus(options = {}) {
     return null;
   } finally {
     voiceKeyState.loading = false;
+  }
+}
+/** 保存成功后统一 toast 文案（中文，明确到 Provider）。 */
+function vkSaveSuccessMessage(label) {
+  return `${label} 的 API Key ${VOICE_KEY_SAVE_OK_TEXT}（已写入服务端配置）`;
+}
+
+/**
+ * 提取后端语义化错误文案（``error`` 码 + ``message`` + ``fields`` 明细）。
+ * 后端 PUT /api/voice-keys 失败时会返回可执行中文提示，这里原样带给用户，
+ * **绝不回显用户提交的 Key 明文**（后端也不会回传）。
+ * @param {object} data 响应体
+ * @param {number} status HTTP 状态码
+ * @returns {string} 可读中文错误文案
+ */
+function vkBackendErrorText(data, status) {
+  const source = data && typeof data === 'object' ? data : {};
+  const code = piText(source.error) || `REQUEST_FAILED(${status})`;
+  const message = piText(source.message) || `保存失败（HTTP ${status}）`;
+  const fieldsDetail = [];
+  const fields = source.fields && typeof source.fields === 'object' ? source.fields : null;
+  if (fields) {
+    Object.keys(fields).forEach((key) => {
+      const detail = piText(fields[key]);
+      if (detail) fieldsDetail.push(detail);
+    });
+  }
+  const suffix = fieldsDetail.length ? `（${fieldsDetail.join('；')}）` : '';
+  return `${code}：${message}${suffix}`;
+}
+
+/**
+ * 保存某个 Provider 的 API Key：``apiFetch`` → ``PUT /api/voice-keys``。
+ *
+ * 成功：中文 toast 成功提示 → 清空密码输入框 → 重新 GET /api/voice-keys 刷新徽标；
+ * 失败：把后端语义化错误文案原样展示（toast + 状态行），不改动输入框内容；
+ * 全程**不回显任何明文 Key**（输入框 type=password，成功后置空）。
+ * @param {string} providerKey 白名单内的 Provider key
+ * @returns {Promise<boolean>} 是否保存成功
+ */
+async function vkSaveProviderKey(providerKey) {
+  const provider = VOICE_KEY_PROVIDERS.find((item) => item.key === providerKey);
+  if (!provider) {
+    // 非白名单 Provider 一律拒绝（与后端封闭白名单同口径），不发请求。
+    showToast(`${VOICE_KEY_SAVE_FAILED_TEXT}：不支持的 Provider`, 'error');
+    return false;
+  }
+  const input = vkSafeNode(`${VOICE_KEY_INPUT_PREFIX}${provider.key}`);
+  const saveBtn = vkSafeNode(`${VOICE_KEY_SAVE_PREFIX}${provider.key}`);
+  const rawKey = input ? piText(input.value) : '';
+  // 前置校验：与后端 VOICE_KEY_MIN_LENGTH 同口径，避免无意义的往返。
+  if (!rawKey) {
+    const msg = `${provider.label} 的 API Key 不能为空`;
+    vkSetKeyStatus(`${VOICE_KEY_SAVE_FAILED_TEXT} —— ${msg}`, 'error');
+    showToast(`${VOICE_KEY_SAVE_FAILED_TEXT}：${msg}`, 'error');
+    if (input) input.focus();
+    return false;
+  }
+  if (saveBtn) saveBtn.disabled = true;
+  vkSetKeyStatus(`正在保存 ${provider.label} 的 API Key…`);
+  try {
+    const res = await apiFetch('/api/voice-keys', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: provider.key, api_key: rawKey }),
+    });
+    let data = {};
+    try {
+      data = await res.json();
+    } catch (err) {
+      data = {};
+    }
+    if (!res.ok) {
+      const detail = vkBackendErrorText(data, res.status);
+      vkSetKeyStatus(`${VOICE_KEY_SAVE_FAILED_TEXT} —— ${detail}`, 'error');
+      showToast(`${VOICE_KEY_SAVE_FAILED_TEXT}：${detail}`, 'error');
+      return false;
+    }
+    // 成功：明文立即从输入框抹掉（绝不回显），再重新回读状态刷新徽标。
+    if (input) input.value = '';
+    vkSetKeyStatus(vkSaveSuccessMessage(provider.label), 'success');
+    showToast(vkSaveSuccessMessage(provider.label), 'success');
+    await vkRefreshKeyStatus({ silent: true });
+    return true;
+  } catch (err) {
+    const reason = piText(err && err.message) || '未知网络错误';
+    vkSetKeyStatus(`${VOICE_KEY_SAVE_FAILED_TEXT}：${reason}`, 'error');
+    showToast(`${VOICE_KEY_SAVE_FAILED_TEXT}：${reason}`, 'error');
+    return false;
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
   }
 }
 

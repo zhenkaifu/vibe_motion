@@ -3401,8 +3401,20 @@ class VoiceKeyPanelStructureTest(unittest.TestCase):
             "状态回读必须走 T14a 的 apiFetch 调 GET /api/voice-keys",
         )
         self.assertIn("'GET'", body, "回读必须是显式 GET")
-        self.assertNotIn("'PUT'", body, "T16b-1 只做状态展示，不得发出 PUT 写入请求")
-        self.assertNotIn("method: 'PUT'", self.region, "T16b-1 不涉及 Key 写入（留给 T16b-2）")
+        # T16b-2 起写入请求已经落地，但仍只允许出现在独立的保存函数里：
+        # 回读函数 ``vkRefreshKeyStatus`` 本身必须保持纯 GET（不含任何 PUT 字样）。
+        self.assertNotIn("PUT", body, "回读函数自身不得混入 PUT 写入逻辑")
+        self.assertIn(
+            "method: 'PUT'",
+            self.region,
+            "T16b-2 需要保存交互：PUT /api/voice-keys 请求点必须存在",
+        )
+        self.assertEqual(
+            self.region.count("method: 'PUT'"),
+            1,
+            "写入请求点应只有一处（vkSaveProviderKey），避免散落重复实现",
+        )
+        self.assertIn("headers: { 'Content-Type': 'application/json' }", self.region)
 
     # ------------------------------------------------------------------ #
     # 2. 三个白名单 Provider + 状态文案
@@ -3433,10 +3445,18 @@ class VoiceKeyPanelStructureTest(unittest.TestCase):
     def test_status_normalization_keeps_only_booleans(self) -> None:
         body = self._function_body("function vkNormalizeStatus(data)")
         self.assertIn("=== true", body, "白名单状态只认严格布尔 true，字符串一律视为未配置")
-        self.assertNotIn("api_key", self.region, "前端不得读取 / 回显 api_key 字段")
+        # T16b-2 起前端确实会构造 ``{provider, api_key}`` 请求体，但只允许出现在
+        # 保存函数的 PUT 请求体那唯一一处（见 VoiceKeySaveInteractionTest），
+        # 状态对象与状态渲染永远只存 / 只写布尔值。
+        self.assertNotIn("api_key", body, "状态归一化不得读取 / 保留 api_key 字段")
         self.assertNotIn("FISH_AUDIO_API_KEY", self.region, "前端不得回显环境变量名")
         self.assertNotIn("MINIMAX_API_KEY", self.region)
         self.assertNotIn("ELEVENLABS_API_KEY", self.region)
+        self.assertEqual(
+            self.region.count("api_key"),
+            1,
+            "api_key 只应出现在 PUT 请求体构造处，其余位置一律不得提及明文 Key",
+        )
         state_body = self._function_body("function vkSetKeyStatus(message, tone = '')")
         self.assertIn("textContent", state_body, "状态提示行必须用 textContent 写入")
 
@@ -3549,6 +3569,172 @@ class VoiceKeyPanelStructureTest(unittest.TestCase):
                 self.region,
                 f"前端 Key 配置区缺少后端白名单 Provider：{provider}",
             )
+
+
+class VoiceKeySaveInteractionTest(VoiceKeyPanelStructureTest):
+    """``web/static/app.js`` Provider API Key 密码输入与保存交互回归（T16b-2）。
+
+    只读 ``app.js`` 源码做静态结构断言（不执行 JS、不依赖浏览器）：
+    * 三行 Provider 每行都有 ``type=password`` 输入框 + 保存按钮（沿用既有
+      ``pi-input`` / ``btn btn-gold btn-sm`` 样式类，index.html / styles.css 零改动）；
+    * 保存走 ``apiFetch`` → ``PUT /api/voice-keys``，请求体是
+      ``{provider, api_key}``（与后端 PUT 契约一一对应）；
+    * 成功后：中文 toast 成功提示 → 清空密码输入框 → 重新 ``GET /api/voice-keys``
+      刷新状态徽标；失败：原样展示后端语义化错误文案（``error`` + ``message``
+      + ``fields``）；
+    * 任何位置都不回显明文 Key（``api_key`` 只在 PUT 请求体出现一次）；
+    * 继承 ``VoiceKeyPanelStructureTest`` 的全部用例，保证 T16b-1 结构回归继续跑绿。
+    """
+
+    # ---------------------------------------------------------------- #
+    # 1. 每行密码输入框 + 保存按钮
+    # ---------------------------------------------------------------- #
+    def test_each_provider_row_has_password_input_and_save_button(self) -> None:
+        body = self._function_body("function vkEnsureKeyPanel()")
+        self.assertIn("input.type = 'password'", body, "每行必须渲染 type=password 密码输入框")
+        self.assertIn("VOICE_KEY_INPUT_PREFIX", body, "密码输入框 id 需按 Provider 前缀生成")
+        self.assertIn("VOICE_KEY_SAVE_PREFIX", body, "保存按钮 id 需按 Provider 前缀生成")
+        self.assertIn("input.placeholder", body, "密码框需给占位提示（且不得回显已有 Key）")
+        self.assertIn("save.textContent = '保存'", body, "保存按钮文案必须是中文「保存」")
+        self.assertIn("btn btn-gold btn-sm", body, "保存按钮沿用既有按钮样式类（零改动 CSS）")
+        self.assertIn("pi-input", body, "密码输入框沿用既有 pi-input 样式类")
+        self.assertIn(
+            "save.addEventListener('click'",
+            body,
+            "保存按钮需绑定点击事件触发保存",
+        )
+        self.assertIn(
+            "vkSaveProviderKey(provider.key)",
+            body,
+            "点击保存必须按 Provider key 调用保存逻辑",
+        )
+        # 输入框默认值必须为空：绝不把后端回读的状态倒进输入框冒充明文 Key
+        self.assertNotIn("input.value = ", body.replace("input.value = ''", ""), 
+                         "输入框不得被写入任何已有值（不回显明文 Key）")
+
+    # ---------------------------------------------------------------- #
+    # 2. PUT /api/voice-keys 请求契约
+    # ---------------------------------------------------------------- #
+    def test_save_uses_api_fetch_put_voice_keys(self) -> None:
+        body = self._function_body("async function vkSaveProviderKey(providerKey)")
+        self.assertIn(
+            "apiFetch('/api/voice-keys'",
+            body,
+            "保存必须走 T14a 的 apiFetch 调 /api/voice-keys",
+        )
+        self.assertIn("method: 'PUT'", body, "保存必须是 PUT 请求")
+        self.assertIn("JSON.stringify({ provider: provider.key, api_key: rawKey })", body)
+        self.assertIn("Content-Type", body, "PUT 必须带 application/json 请求头")
+
+    def test_save_rejects_non_whitelisted_provider_without_request(self) -> None:
+        body = self._function_body("async function vkSaveProviderKey(providerKey)")
+        self.assertIn("VOICE_KEY_PROVIDERS.find(", body, "必须按封闭白名单校验 Provider")
+        self.assertLess(
+            body.find("VOICE_KEY_PROVIDERS.find("),
+            body.find("apiFetch('/api/voice-keys'"),
+            "白名单校验必须在发出请求之前",
+        )
+        self.assertIn("VOICE_KEY_SAVE_FAILED_TEXT", body, "非白名单 Provider 必须给出失败提示")
+
+    # ---------------------------------------------------------------- #
+    # 3. 成功路径：中文 toast + 清空输入 + 重新回读
+    # ---------------------------------------------------------------- #
+    def test_success_clears_input_and_refreshes_status(self) -> None:
+        body = self._function_body("async function vkSaveProviderKey(providerKey)")
+        self.assertIn("if (!res.ok)", body, "必须显式处理 HTTP 非 2xx")
+        self.assertIn("input.value = ''", body, "保存成功后必须清空密码输入框（不留明文）")
+        self.assertIn("vkSaveSuccessMessage", body, "成功提示必须走统一中文文案函数")
+        self.assertIn("showToast(", body, "成功后必须给用户可见中文 toast")
+        self.assertIn("vkRefreshKeyStatus(", body, "成功后必须重新 GET /api/voice-keys 刷新徽标")
+        self.assertLess(
+            body.find("input.value = ''"),
+            body.find("vkRefreshKeyStatus("),
+            "必须先清空输入框再重新回读状态",
+        )
+        self.assertIn("finally {", body, "按钮禁用状态必须无条件恢复")
+        self.assertIn("saveBtn.disabled = false", body)
+
+    def test_success_and_failure_copy_is_chinese_and_explicit(self) -> None:
+        self.assertIn("const VOICE_KEY_SAVE_OK_TEXT = '保存成功';", self.region)
+        self.assertIn("const VOICE_KEY_SAVE_FAILED_TEXT = '保存失败';", self.region)
+        helper = self._function_body("function vkSaveSuccessMessage(label)")
+        self.assertIn("VOICE_KEY_SAVE_OK_TEXT", helper, "成功 toast 必须复用中文成功文案")
+        self.assertIn("${label}", helper, "成功 toast 应指明是哪个 Provider")
+
+    def test_empty_input_is_rejected_locally_with_hint(self) -> None:
+        body = self._function_body("async function vkSaveProviderKey(providerKey)")
+        self.assertIn("if (!rawKey)", body, "空 Key 必须本地前置拦截")
+        self.assertIn("不能为空", body, "空 Key 需给出可执行中文提示")
+        self.assertLess(
+            body.find("if (!rawKey)"),
+            body.find("apiFetch('/api/voice-keys'"),
+            "空 Key 不得发出无意义的 PUT 往返",
+        )
+
+    # ---------------------------------------------------------------- #
+    # 4. 失败路径：后端语义化错误文案原样透传
+    # ---------------------------------------------------------------- #
+    def test_failure_surfaces_backend_error_text(self) -> None:
+        body = self._function_body("async function vkSaveProviderKey(providerKey)")
+        self.assertIn("vkBackendErrorText(", body, "失败文案必须由后端语义化错误构造")
+        self.assertIn("res.status", body, "失败文案需带 HTTP 状态兜底")
+        self.assertIn("catch (err)", body, "网络层失败同样要捕获并报错")
+        self.assertIn(
+            "vkRefreshKeyStatus({ silent: true })",
+            body,
+            "保存后的回读应静默刷新状态行，避免再弹一次 toast 干扰成功提示",
+        )
+
+    def test_backend_error_text_extracts_code_message_and_fields(self) -> None:
+        body = self._function_body("function vkBackendErrorText(data, status)")
+        self.assertIn("source.error", body, "应读取后端 error 错误码")
+        self.assertIn("source.message", body, "应读取后端 message 语义化文案")
+        self.assertIn("source.fields", body, "应展开后端 fields 字段级明细")
+        self.assertNotIn("rawKey", body, "错误文案构造不得接触用户提交的 Key")
+
+    # ---------------------------------------------------------------- #
+    # 5. 任何位置不回显明文 Key
+    # ---------------------------------------------------------------- #
+    def test_no_plaintext_key_echo_anywhere(self) -> None:
+        self.assertEqual(
+            self.region.count("api_key"),
+            1,
+            "api_key 只允许出现在 PUT 请求体构造处",
+        )
+        save_body = self._function_body("async function vkSaveProviderKey(providerKey)")
+        self.assertNotIn("showToast(`${rawKey}", save_body, "toast 不得拼接 Key 明文")
+        self.assertNotIn("textContent = rawKey", save_body, "DOM 不得写入 Key 明文")
+        self.assertIn("input.type = 'password'", self._function_body("function vkEnsureKeyPanel()"))
+        # 状态对象只存布尔值：保存成功也不得把 Key 存进内存状态
+        self.assertNotIn("api_key", self._function_body("function vkNormalizeStatus(data)"))
+        self.assertNotIn(
+            "voiceKeyState.api_key",
+            self.region,
+            "内存状态不得持有 Key 明文",
+        )
+
+    # ---------------------------------------------------------------- #
+    # 6. 边界：index.html / styles.css 锁定不动
+    # ---------------------------------------------------------------- #
+    def test_html_and_css_untouched_by_save_interaction(self) -> None:
+        index_html = (WEB_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        styles_css = (WEB_DIR / "static" / "styles.css").read_text(encoding="utf-8")
+        for marker in (
+            "ip-profile-voice-key-input-",
+            "ip-profile-voice-key-save-",
+            "pi-voice-key-input",
+            "voice-keys",
+        ):
+            self.assertNotIn(
+                marker,
+                index_html,
+                f"index.html 不应预置 {marker}（T16b-2 边界：DOM 由 JS 惰性创建）",
+            )
+        self.assertNotIn(
+            "pi-voice-key-input",
+            styles_css,
+            "styles.css 不应新增 pi-voice-key-input 规则（T16b-2 边界：零改动 CSS）",
+        )
 
 
 if __name__ == "__main__":
