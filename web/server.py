@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -19,6 +20,38 @@ from aiohttp import web
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "pipeline") not in sys.path:
     sys.path.insert(0, str(ROOT / "pipeline"))
+
+# 优先把 pipeline 作为包整体导入：保证 VoiceCloneError 等类型与
+# ``pipeline.*`` 内部抛出的异常是同一个类对象（否则 except 匹配不到，
+# 可执行错误码会退化成 PROVIDER_ERROR）。
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+try:  # 作为包导入（pipeline.voice_clone）
+    from pipeline.voice_clone import (  # noqa: E402
+        AUDIO_TOO_SHORT,
+        AUTH_FAILED,
+        FALLBACK_REQUIRED,
+        LOW_SNR,
+        MISSING_API_KEY,
+        PROVIDER_ERROR,
+        VoiceCloneError,
+    )
+    from pipeline.voice_clone_extra import (  # noqa: E402
+        get_provider as get_voice_provider,
+    )
+except ImportError:  # pragma: no cover - 兜底：作为顶层模块导入
+    from voice_clone import (  # type: ignore  # noqa: E402
+        AUDIO_TOO_SHORT,
+        AUTH_FAILED,
+        FALLBACK_REQUIRED,
+        LOW_SNR,
+        MISSING_API_KEY,
+        PROVIDER_ERROR,
+        VoiceCloneError,
+    )
+    from voice_clone_extra import (  # type: ignore  # noqa: E402
+        get_provider as get_voice_provider,
+    )
 
 from generate import REMOTION_DIR, load_env  # noqa: E402
 import ip_profile as ip_profile_store  # noqa: E402
@@ -420,6 +453,494 @@ async def handle_upload_ip_profile_avatar(request: web.Request) -> web.Response:
         "avatarFile": saved_name,
         "profile": updated.to_dict(),
     })
+
+
+# ── 声音克隆 / 试听合成 ───────────────────────────────────────────────────────
+
+#: 声纹克隆干声单文件上限 20MB
+VOICE_SAMPLE_MAX_BYTES = 20 * 1024 * 1024
+#: 干声扩展名白名单（WAV / MP3 / M4A）
+VOICE_SAMPLE_EXTENSIONS = {".wav", ".mp3", ".m4a"}
+#: 试听合成文本上限（字符数）
+PREVIEW_TEXT_MAX_CHARS = 500
+#: 试听音频输出目录名（相对档案目录）
+PREVIEWS_DIRNAME = "previews"
+#: 允许用于克隆的云端 Provider（edge_tts / local 不支持克隆，不做静默回退）
+VOICE_CLONE_PROVIDERS = ("fish_audio", "minimax", "elevenlabs", "edge_tts")
+#: 允许用于试听合成的 Provider
+VOICE_PREVIEW_PROVIDERS = ("fish_audio", "minimax", "elevenlabs", "edge_tts")
+#: VoiceCloneError 错误码 → (HTTP 状态码, 中文修复指引)
+VOICE_ERROR_HINTS: dict[str, tuple[int, str]] = {
+    MISSING_API_KEY: (
+        502,
+        "缺少声音克隆 API Key：请在项目根目录 .env 中补全对应 Provider 的 Key"
+        "（FISH_AUDIO_API_KEY / MINIMAX_API_KEY / ELEVENLABS_API_KEY）后重启服务并重试",
+    ),
+    AUTH_FAILED: (
+        502,
+        "声音克隆 API Key 校验失败：请确认 .env 中的 Key 未过期、未停用，"
+        "且拥有声音克隆权限后重试",
+    ),
+    AUDIO_TOO_SHORT: (
+        502,
+        "干声时长不足：请重新录制 ≥15 秒、仅你本人清读的干声再上传",
+    ),
+    LOW_SNR: (
+        502,
+        "干声信噪比过低（近似静音或底噪过大）：请在安静环境重录，"
+        "关闭风扇等设备噪音后再上传",
+    ),
+    FALLBACK_REQUIRED: (
+        502,
+        "该 Provider 不支持声音克隆（如 edge_tts 系统音色）：请改选 "
+        "fish_audio / minimax / elevenlabs 之一，或改用试听合成接口",
+    ),
+    PROVIDER_ERROR: (
+        502,
+        "声音克隆服务调用失败：请检查网络连通性与干声格式（推荐未压缩 WAV）后重试",
+    ),
+}
+
+
+def _voice_error_payload(code: str, message: str) -> dict[str, str]:
+    """把 Provider 错误码映射成 ``{error, message}``（含中文修复指引，绝不含 voice_id）。"""
+    normalized = code if code in VOICE_ERROR_HINTS else PROVIDER_ERROR
+    _, hint = VOICE_ERROR_HINTS[normalized]
+    detail = str(message or "").strip()
+    # 事件字段始终带中文修复指引，避免前端只展示原始英文报错
+    return {"error": normalized, "message": f"{hint}（原始错误：{detail}）" if detail else hint}
+
+
+def _detect_voice_sample_kind(payload: bytes) -> str:
+    """按魔数探测干声类型，返回 ``wav`` / ``mp3`` / ``m4a``，无法识别返回空串。"""
+    if len(payload) >= 12 and payload[:4] == b"RIFF" and payload[8:12] == b"WAVE":
+        return "wav"
+    if payload[:4] == b"OggS" or payload[:4] == b"fLaC":
+        return ""
+    if len(payload) >= 8 and payload[4:8] == b"ftyp":
+        return "m4a"
+    if payload[:3] == b"ID3":
+        return "mp3"
+    if len(payload) >= 2 and payload[0] == 0xFF and (payload[1] & 0xE0) == 0xE0:
+        return "mp3"
+    return ""
+
+
+def _validate_voice_sample_payload(filename: str, size: int, head: bytes) -> str | None:
+    """校验干声扩展名 / 大小 / 魔数；通过返回 None，否则返回中文错误提示。
+
+    ``size`` 为流式读取时统计的总字节数，``head`` 为文件前若干字节
+    （只读文件头即可判定魔数，避免把 20MB 载荷整块读进内存）。
+    """
+    if not filename:
+        return "上传文件缺少文件名"
+    extension = Path(filename).suffix.lower()
+    if extension not in VOICE_SAMPLE_EXTENSIONS:
+        return (
+            f"声音克隆仅支持 WAV / MP3 / M4A 格式，当前文件类型为 "
+            f"{extension or '（无扩展名）'}"
+        )
+    if size <= 0:
+        return "上传的干声文件内容为空（0 字节）"
+    if size > VOICE_SAMPLE_MAX_BYTES:
+        return f"干声文件过大：{size} 字节，上限 {VOICE_SAMPLE_MAX_BYTES} 字节（20MB）"
+    detected = _detect_voice_sample_kind(head)
+    if not detected:
+        return "文件内容不是合法的 WAV / MP3 / M4A 音频（疑似扩展名伪装）"
+    if extension.lstrip(".") != detected:
+        return f"文件扩展名与音频内容不一致（内容为 {detected.upper()}）"
+    return None
+
+
+def _resolve_voice_provider(name: Any, allowed: tuple[str, ...], action: str) -> tuple[str, Any]:
+    """校验并构造 Provider，返回 ``(provider_name, provider)``。
+
+    未知名 / 未注册 Provider 一律抛 :class:`VoiceCloneError`，不做任何静默回退。
+    """
+    key = str(name or "").strip().lower()
+    if key not in allowed:
+        supported = " / ".join(allowed)
+        raise VoiceCloneError(
+            f"不支持的 Provider：{name!r}，{action}可用取值：{supported}",
+            code=PROVIDER_ERROR,
+        )
+    try:
+        return key, get_voice_provider(key)
+    except ValueError as exc:
+        raise VoiceCloneError(str(exc), code=PROVIDER_ERROR) from exc
+
+
+def _previews_dir(profile_id: str) -> Path:
+    """返回某档案的试听音频目录（校验 id 后拼接路径，不做文件系统副作用）。"""
+    ip_profile_store._check_profile_id(profile_id)
+    return ip_profile_store.IP_PROFILES_DIR / profile_id / PREVIEWS_DIRNAME
+
+
+def _run_voice_clone_job(
+    job_id: str,
+    profile_id: str,
+    sample_path: str,
+    provider_name: str,
+    display_name: str,
+) -> None:
+    """后台执行声音克隆：成功后把 voice_id 写回 profile，失败写 job.error。"""
+    _update_job(job_id, status="running", startedAt=int(time.time()))
+    _append_job_log(job_id, "clone", 20, f"开始上传干声到 {provider_name} 克隆声纹…")
+    try:
+        _, provider = _resolve_voice_provider(
+            provider_name, VOICE_CLONE_PROVIDERS, "声音克隆"
+        )
+        voice_id = str(provider.clone_voice(sample_path, display_name=display_name) or "").strip()
+        if not voice_id:
+            # 绝不写入伪造 / 空 voice_id
+            raise VoiceCloneError(
+                f"{provider_name} 未返回可用的 voice_id，请稍后重试或更换 Provider",
+                code=PROVIDER_ERROR,
+            )
+        _append_job_log(job_id, "save", 80, f"克隆成功，正在写入档案（voice_id={voice_id}）…")
+        ip_profile_store.update_profile(profile_id, {"voice_id": voice_id})
+        _update_job(
+            job_id,
+            status="completed",
+            stage="done",
+            progress=100,
+            message="声纹克隆完成，已写入 IP 档案！",
+            result={"voice_id": voice_id, "provider": provider_name},
+            finishedAt=int(time.time()),
+        )
+    except VoiceCloneError as exc:
+        payload = _voice_error_payload(exc.code, str(exc))
+        _update_job(
+            job_id,
+            status="failed",
+            stage="error",
+            progress=100,
+            error=payload["message"],
+            errorCode=payload["error"],
+            message=payload["message"],
+            finishedAt=int(time.time()),
+        )
+        _append_job_log(job_id, "error", 0, payload["message"])
+    except ProfileNotFound:
+        message = f"IP 档案不存在：{profile_id}"
+        _update_job(
+            job_id,
+            status="failed",
+            stage="error",
+            progress=100,
+            error=message,
+            errorCode="PROFILE_NOT_FOUND",
+            message=message,
+            finishedAt=int(time.time()),
+        )
+        _append_job_log(job_id, "error", 0, message)
+    except Exception as exc:  # noqa: BLE001 - 兜底：任何异常都要落成可读失败
+        payload = _voice_error_payload(PROVIDER_ERROR, str(exc))
+        _update_job(
+            job_id,
+            status="failed",
+            stage="error",
+            progress=100,
+            error=payload["message"],
+            errorCode=payload["error"],
+            message=payload["message"],
+            finishedAt=int(time.time()),
+        )
+        _append_job_log(job_id, "error", 0, payload["message"])
+    finally:
+        # 干声临时目录（含 sample.wav）在任务结束后整体清理
+        try:
+            shutil.rmtree(Path(sample_path).parent, ignore_errors=True)
+        except OSError:  # pragma: no cover - 极端权限场景
+            pass
+        _save_jobs()
+
+
+def _run_voice_preview_job(
+    job_id: str,
+    profile_id: str,
+    text: str,
+    voice_id: str,
+    provider_name: str,
+) -> None:
+    """后台执行试听合成：音频落盘 previews/ 并把 audio_url 写进 job.result。"""
+    _update_job(job_id, status="running", startedAt=int(time.time()))
+    _append_job_log(job_id, "synthesize", 20, f"开始用 {provider_name} 合成试听音频…")
+    try:
+        _, provider = _resolve_voice_provider(
+            provider_name, VOICE_PREVIEW_PROVIDERS, "试听合成"
+        )
+        out_dir = _previews_dir(profile_id)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"{uuid.uuid4().hex}.wav"
+        provider.synthesize(text, voice_id, str(out_path))
+        if not out_path.exists() or out_path.stat().st_size == 0:
+            raise VoiceCloneError(
+                f"{provider_name} 未返回可用的试听音频（输出文件为空），请稍后重试",
+                code=PROVIDER_ERROR,
+            )
+        audio_url = f"/api/ip-profiles/{profile_id}/previews/{out_path.name}"
+        _update_job(
+            job_id,
+            status="completed",
+            stage="done",
+            progress=100,
+            message="试听音频合成完成！",
+            result={"audio_url": audio_url, "provider": provider_name},
+            finishedAt=int(time.time()),
+        )
+    except VoiceCloneError as exc:
+        payload = _voice_error_payload(exc.code, str(exc))
+        _update_job(
+            job_id,
+            status="failed",
+            stage="error",
+            progress=100,
+            error=payload["message"],
+            errorCode=payload["error"],
+            message=payload["message"],
+            finishedAt=int(time.time()),
+        )
+        _append_job_log(job_id, "error", 0, payload["message"])
+    except Exception as exc:  # noqa: BLE001
+        payload = _voice_error_payload(PROVIDER_ERROR, str(exc))
+        _update_job(
+            job_id,
+            status="failed",
+            stage="error",
+            progress=100,
+            error=payload["message"],
+            errorCode=payload["error"],
+            message=payload["message"],
+            finishedAt=int(time.time()),
+        )
+        _append_job_log(job_id, "error", 0, payload["message"])
+    finally:
+        _save_jobs()
+
+
+def _new_voice_job(job_type: str, profile_id: str, provider_name: str) -> dict[str, Any]:
+    """创建一条异步任务并登记到 ``_JOBS``。"""
+    now = int(time.time())
+    job: dict[str, Any] = {
+        "id": f"job-{uuid.uuid4().hex[:10]}",
+        "type": job_type,
+        "profileId": profile_id,
+        "provider": provider_name,
+        "status": "queued",
+        "stage": "queued",
+        "progress": 5,
+        "message": "任务已创建，准备启动…",
+        "logs": [{
+            "time": time.strftime("%H:%M:%S"),
+            "stage": "queued",
+            "message": f"已创建{('声音克隆' if job_type == 'voice_clone' else '试听合成')}任务（{provider_name}）",
+        }],
+        "createdAt": now,
+        "updatedAt": now,
+        "result": None,
+        "error": None,
+    }
+    with _JOBS_LOCK:
+        _JOBS[job["id"]] = job
+    _save_jobs()
+    return job
+
+
+async def handle_clone_voice(request: web.Request) -> web.Response:
+    """``POST /api/ip-profiles/{id}/clone-voice``：上传干声，异步克隆声纹。"""
+    profile_id = request.match_info["profile_id"]
+    try:
+        reader = await request.multipart()
+    except Exception:
+        return _error(
+            "INVALID_AUDIO",
+            "请使用 multipart/form-data 上传干声（file 字段 + provider 字段）",
+            422,
+        )
+
+    filename = ""
+    provider_name = ""
+    head = bytearray()
+    total = 0
+    # 流式写临时文件：① 不把 20MB 干声整块留在内存；② 超限立即截断，不读完剩余载荷。
+    # 目录在通过校验后才按需创建（先写文件，最后检查扩展名 / 魔数）。
+    tmp_dir = Path(tempfile.mkdtemp(prefix="voice-clone-"))
+    tmp_path = tmp_dir / "sample.bin"
+    truncated = False
+    try:
+        with tmp_path.open("wb") as handle:
+            while True:
+                part = await reader.next()
+                if part is None:
+                    break
+                if part.name == "provider":
+                    provider_name = (await part.text()).strip()
+                    continue
+                if part.name != "file":
+                    continue
+                filename = part.filename or ""
+                while True:
+                    chunk = await part.read_chunk(size=256 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > VOICE_SAMPLE_MAX_BYTES:
+                        truncated = True
+                        break
+                    if len(head) < 64:
+                        head.extend(chunk[: 64 - len(head)])
+                    handle.write(chunk)
+                if truncated:
+                    break
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+    if truncated:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return _error(
+            "INVALID_AUDIO",
+            f"干声文件过大：超过上限 {VOICE_SAMPLE_MAX_BYTES} 字节（20MB）",
+            422,
+        )
+
+    if not filename:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return _error("INVALID_AUDIO", "请上传干声文件（multipart 的 file 字段）", 422)
+
+    problem = _validate_voice_sample_payload(filename, total, bytes(head))
+    if problem:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return _error("INVALID_AUDIO", problem, 422)
+
+    if not provider_name:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return _error(
+            "INVALID_PROVIDER",
+            "缺少 provider 字段：可用取值 " + " / ".join(VOICE_CLONE_PROVIDERS),
+            422,
+        )
+    if provider_name.strip().lower() not in VOICE_CLONE_PROVIDERS:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return _error(
+            "INVALID_PROVIDER",
+            f"不支持的 Provider：{provider_name!r}，声音克隆可用取值："
+            + " / ".join(VOICE_CLONE_PROVIDERS),
+            422,
+        )
+    provider_name = provider_name.strip().lower()
+
+    try:
+        profile = await asyncio.to_thread(ip_profile_store.get_profile, profile_id)
+    except ProfileValidationError as exc:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        fields = dict(exc.fields)
+        if "id" in fields:
+            return _error("INVALID_PROFILE_ID", fields["id"], 400, fields=fields)
+        return _error("VALIDATION_FAILED", str(exc), 422, fields=fields)
+    except ProfileNotFound:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        return _error("PROFILE_NOT_FOUND", f"IP 档案不存在：{profile_id}", 404)
+
+    # 临时文件名带上真实扩展名（Provider 若按扩展名分流解码，可正确识别）
+    suffix = Path(filename).suffix.lower()
+    sample_path = tmp_dir / f"sample{suffix}"
+    tmp_path.rename(sample_path)
+
+    job = _new_voice_job("voice_clone", profile_id, provider_name)
+    asyncio.get_running_loop().run_in_executor(
+        None,
+        _run_voice_clone_job,
+        job["id"],
+        profile_id,
+        str(sample_path),
+        provider_name,
+        profile.display_name,
+    )
+    return web.json_response({"job_id": job["id"], "job": job}, status=202)
+
+
+async def handle_preview_voice(request: web.Request) -> web.Response:
+    """``POST /api/ip-profiles/{id}/preview-voice``：异步合成试听音频。"""
+    profile_id = request.match_info["profile_id"]
+    try:
+        body = await request.json()
+    except Exception:
+        return _error("INVALID_JSON", "请求体必须是 JSON", 400)
+    if not isinstance(body, dict):
+        return _error("INVALID_JSON", "请求体必须是 JSON 对象", 400)
+
+    text = body.get("text")
+    text = text.strip() if isinstance(text, str) else ""
+    if not text:
+        return _error("INVALID_TEXT", "试听文本不能为空，请输入要合成的台词", 422)
+    if len(text) > PREVIEW_TEXT_MAX_CHARS:
+        return _error(
+            "INVALID_TEXT",
+            f"试听文本过长：{len(text)} 字，上限 {PREVIEW_TEXT_MAX_CHARS} 字，请精简后重试",
+            422,
+        )
+
+    provider_name = str(body.get("provider") or "").strip().lower()
+    if not provider_name:
+        return _error(
+            "INVALID_PROVIDER",
+            "缺少 provider 字段：可用取值 " + " / ".join(VOICE_PREVIEW_PROVIDERS),
+            422,
+        )
+    if provider_name not in VOICE_PREVIEW_PROVIDERS:
+        return _error(
+            "INVALID_PROVIDER",
+            f"不支持的 Provider：{body.get('provider')!r}，试听合成可用取值："
+            + " / ".join(VOICE_PREVIEW_PROVIDERS),
+            422,
+        )
+
+    raw_voice_id = body.get("voice_id")
+    voice_id = raw_voice_id.strip() if isinstance(raw_voice_id, str) else ""
+
+    try:
+        profile = await asyncio.to_thread(ip_profile_store.get_profile, profile_id)
+    except ProfileValidationError as exc:
+        fields = dict(exc.fields)
+        if "id" in fields:
+            return _error("INVALID_PROFILE_ID", fields["id"], 400, fields=fields)
+        return _error("VALIDATION_FAILED", str(exc), 422, fields=fields)
+    except ProfileNotFound:
+        return _error("PROFILE_NOT_FOUND", f"IP 档案不存在：{profile_id}", 404)
+
+    # 未显式给 voice_id 时回落到档案里已克隆的声纹（仍为空的克隆型 Provider 会明确报错）
+    if not voice_id and provider_name != "edge_tts":
+        voice_id = (profile.voice_id or "").strip()
+
+    job = _new_voice_job("voice_preview", profile_id, provider_name)
+    asyncio.get_running_loop().run_in_executor(
+        None,
+        _run_voice_preview_job,
+        job["id"],
+        profile_id,
+        text,
+        voice_id,
+        provider_name,
+    )
+    return web.json_response({"job_id": job["id"], "job": job}, status=202)
+
+
+async def handle_ip_profile_preview_audio(request: web.Request) -> web.StreamResponse:
+    """``GET /api/ip-profiles/{id}/previews/{filename}``：回放试听音频。"""
+    profile_id = request.match_info["profile_id"]
+    filename = request.match_info["filename"]
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise web.HTTPBadRequest(text="Invalid filename")
+    try:
+        base_dir = _previews_dir(profile_id).resolve()
+    except ProfileValidationError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+    path = (base_dir / filename).resolve()
+    if path.parent != base_dir or not path.is_file():
+        raise web.HTTPNotFound(text="Preview audio not found")
+    return web.FileResponse(path)
 
 
 async def handle_list_bgms(_request: web.Request) -> web.Response:
@@ -866,6 +1387,12 @@ def create_app() -> web.Application:
     app.router.add_put("/api/ip-profiles/{profile_id}", handle_update_ip_profile)
     app.router.add_delete("/api/ip-profiles/{profile_id}", handle_delete_ip_profile)
     app.router.add_post("/api/ip-profiles/{profile_id}/avatar", handle_upload_ip_profile_avatar)
+    app.router.add_post("/api/ip-profiles/{profile_id}/clone-voice", handle_clone_voice)
+    app.router.add_post("/api/ip-profiles/{profile_id}/preview-voice", handle_preview_voice)
+    app.router.add_get(
+        "/api/ip-profiles/{profile_id}/previews/{filename}",
+        handle_ip_profile_preview_audio,
+    )
     app.router.add_get("/api/skills", handle_list_skills)
     app.router.add_get("/api/skills/{skill_id}", handle_get_skill)
     app.router.add_get("/api/skills/{skill_id}/download", handle_download_skill)
