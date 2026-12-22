@@ -40,6 +40,24 @@ const state = {
 
 const audioEl = document.getElementById('globalAudio');
 
+// ── Project IP 工作流状态（T13a：模式切换 + 步骤 1 项目分析与素材上传）──
+const PI_MODE_STORAGE_KEY = 'studio-mode';
+const PI_MODES = ['vibemotion', 'project-ip'];
+/** 素材数量上限（与 server.py PROJECT_ASSET_MAX_COUNT 对齐） */
+const PI_ASSET_MAX_COUNT = 5;
+/** 单文件大小上限：20MB（与 server.py PROJECT_ASSET_MAX_BYTES 对齐） */
+const PI_ASSET_MAX_BYTES = 20 * 1024 * 1024;
+/** 前端扩展名白名单（与 server.py PROJECT_ASSET_EXTENSIONS 对齐） */
+const PI_ASSET_EXTENSIONS = ['png', 'jpg', 'jpeg', 'webp', 'mp4', 'mov'];
+
+const piState = {
+  mode: localStorage.getItem(PI_MODE_STORAGE_KEY) || 'vibemotion',
+  brief: null,
+  assets: [],
+  plan: null,
+  currentJobId: null,
+};
+
 // ── Utilities ────────────────────────────────────────────────────────────────
 
 function esc(str) {
@@ -70,15 +88,340 @@ function toast(msg, duration = 3200) {
   }, duration);
 }
 
+/** 统一提示入口：type ∈ 'error' | 'success' | 'info'（错误提示默认停留更久）。 */
+function showToast(msg, type = 'info', duration = 0) {
+  const text = String(msg ?? '').trim();
+  if (!text) return;
+  const box = document.getElementById('toastContainer');
+  if (!box) return;
+  const el = document.createElement('div');
+  el.className = `toast toast-${type}`;
+  el.dataset.toastType = type;
+  el.textContent = text;
+  box.appendChild(el);
+  const ttl = duration > 0 ? duration : (type === 'error' ? 5200 : 3200);
+  setTimeout(() => {
+    el.style.opacity = '0';
+    el.style.transition = 'opacity 0.25s ease';
+    setTimeout(() => el.remove(), 260);
+  }, ttl);
+}
+
 async function api(url, options = {}) {
   const res = await fetch(url, options);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `请求失败 (${res.status})`);
+    // 项目接口统一返回 {error: 错误码, message: 中文诊断}：优先展示中文诊断，
+    // 同时把错误码挂在 err.code 上，供调用方区分分支（既有 VibeMotion 行为不变）。
+    const err = new Error(data.message || data.error || `请求失败 (${res.status})`);
+    err.code = data.error || 'REQUEST_FAILED';
+    err.status = res.status;
+    throw err;
   }
   return data;
 }
 
+// ── Project IP：模式切换与步骤 1（T13a）──────────────────────────────────────
+
+/** 归一化 Studio 模式：非法值一律回退到 vibemotion。 */
+function normalizeStudioMode(mode) {
+  return PI_MODES.includes(mode) ? mode : 'vibemotion';
+}
+
+/**
+ * 切换 Studio 工作模式：写 body/#appShell 的 data-studio-mode 与 localStorage，
+ * 仅切换 #view-project-ip 与 VibeMotion 主视图的显隐；不触碰任何轮询定时器。
+ */
+function switchStudioMode(mode) {
+  const next = normalizeStudioMode(mode);
+  piState.mode = next;
+  document.body.dataset.studioMode = next;
+  const shell = document.getElementById('appShell');
+  if (shell) shell.dataset.studioMode = next;
+  try {
+    localStorage.setItem(PI_MODE_STORAGE_KEY, next);
+  } catch (err) {
+    /* 隐私模式下 localStorage 不可用：不阻断模式切换 */
+  }
+
+  document.querySelectorAll('.studio-mode-btn').forEach((btn) => {
+    const active = btn.dataset.mode === next;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+
+  const isProjectIp = next === 'project-ip';
+  const piView = document.getElementById('view-project-ip');
+  if (piView) piView.hidden = !isProjectIp;
+  document.querySelectorAll('.view').forEach((view) => {
+    if (view.id === 'view-project-ip') return;
+    // VibeMotion 主视图在 project-ip 模式下隐藏；回到 vibemotion 恢复当前视图。
+    view.classList.toggle('active', !isProjectIp && view.id === `view-${state.view}`);
+  });
+  return next;
+}
+
+/** 取文件名的小写扩展名（不含点）；无扩展名返回空串。 */
+function piFileExtension(name) {
+  const raw = String(name ?? '');
+  const dot = raw.lastIndexOf('.');
+  if (dot <= 0 || dot === raw.length - 1) return '';
+  return raw.slice(dot + 1).toLowerCase();
+}
+
+/** 字节数 → 可读体积（MB / KB）。 */
+function piFormatBytes(bytes) {
+  const size = Number(bytes || 0);
+  if (size >= 1024 * 1024) return `${(size / 1024 / 1024).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(size / 1024))} KB`;
+}
+
+/**
+ * 前端素材校验：返回 {ok, reason}。
+ * 规则：扩展名白名单（png/jpg/jpeg/webp/mp4/mov）+ 单文件 ≤ 20MB + 总数 ≤ 5。
+ */
+function piValidateAssetFile(file, existingCount) {
+  if (!file) return { ok: false, reason: '未选择文件' };
+  const name = file.name || '未命名文件';
+  const ext = piFileExtension(name);
+  if (!ext) {
+    return { ok: false, reason: `「${name}」缺少扩展名，仅支持 PNG / JPG / WebP / MP4 / MOV` };
+  }
+  if (!PI_ASSET_EXTENSIONS.includes(ext)) {
+    return {
+      ok: false,
+      reason: `「${name}」类型不支持（.${ext}），仅支持 PNG / JPG / WebP / MP4 / MOV`,
+    };
+  }
+  const size = Number(file.size || 0);
+  if (size <= 0) {
+    return { ok: false, reason: `「${name}」是空文件（0 字节），请重新导出素材` };
+  }
+  if (size > PI_ASSET_MAX_BYTES) {
+    return {
+      ok: false,
+      reason: `「${name}」${piFormatBytes(size)} 超过单文件上限 20MB，请压缩后再上传`,
+    };
+  }
+  if (existingCount >= PI_ASSET_MAX_COUNT) {
+    return { ok: false, reason: `素材最多 ${PI_ASSET_MAX_COUNT} 个，已达上限` };
+  }
+  return { ok: true, reason: '' };
+}
+
+/** 渲染素材缩略列表（含空态切换）。 */
+function renderProjectAssets() {
+  const list = document.getElementById('pi-asset-list');
+  const empty = document.getElementById('pi-asset-empty');
+  if (!list) return;
+  list.innerHTML = '';
+  if (empty) empty.hidden = piState.assets.length > 0;
+  piState.assets.forEach((asset) => {
+    const li = document.createElement('li');
+    li.className = 'pi-asset-item';
+
+    const thumb = document.createElement('img');
+    thumb.className = 'pi-asset-thumb';
+    thumb.src = asset.url;
+    thumb.alt = asset.filename || '素材';
+    thumb.loading = 'lazy';
+    thumb.addEventListener('error', () => {
+      // 可预期缺失素材：本地降级为占位块，避免拖垮列表渲染
+      thumb.remove();
+    });
+    li.appendChild(thumb);
+
+    const name = document.createElement('span');
+    name.className = 'pi-asset-name';
+    name.textContent = asset.filename || '素材';
+    li.appendChild(name);
+
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'pi-asset-remove';
+    remove.dataset.assetId = asset.asset_id || '';
+    remove.title = '移出本次素材列表';
+    remove.setAttribute('aria-label', `移出素材 ${asset.filename || ''}`);
+    remove.textContent = '✕';
+    remove.addEventListener('click', () => {
+      piState.assets = piState.assets.filter((item) => item.asset_id !== asset.asset_id);
+      renderProjectAssets();
+    });
+    li.appendChild(remove);
+    list.appendChild(li);
+  });
+}
+
+/** 逐个上传合法素材：POST /api/projects/assets（multipart，files 字段）。 */
+async function piUploadAssetFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  let uploaded = 0;
+  for (const file of files) {
+    const verdict = piValidateAssetFile(file, piState.assets.length);
+    if (!verdict.ok) {
+      showToast(verdict.reason, 'error');
+      continue;
+    }
+    const form = new FormData();
+    form.append('files', file, file.name);
+    try {
+      const data = await api('/api/projects/assets', { method: 'POST', body: form });
+      const items = Array.isArray(data.assets) ? data.assets : [];
+      items.forEach((item) => {
+        if (!item || !item.asset_id) return;
+        piState.assets.push({
+          asset_id: item.asset_id,
+          filename: item.filename || file.name,
+          url: item.url || `/api/projects/assets/${item.asset_id}`,
+        });
+        uploaded += 1;
+      });
+      renderProjectAssets();
+    } catch (err) {
+      showToast(`素材上传失败：${err.message}`, 'error');
+    }
+  }
+  if (uploaded > 0) {
+    showToast(`已上传 ${uploaded} 个素材，共 ${piState.assets.length} 个`, 'success');
+  }
+}
+
+/** 渲染 ProjectBrief 摘要卡片（项目名 / tagline / techStack 标签 / 亮点）。 */
+function renderProjectBrief(brief) {
+  const empty = document.getElementById('pi-analysis-empty');
+  const body = document.getElementById('pi-analysis-body');
+  const summary = document.getElementById('pi-analysis-summary');
+  const tags = document.getElementById('pi-analysis-tags');
+  const highlights = document.getElementById('pi-analysis-highlights');
+  if (!body) return;
+  if (!brief) {
+    if (empty) empty.hidden = false;
+    body.classList.add('hidden');
+    body.hidden = true;
+    return;
+  }
+  const name = brief.name || '未命名项目';
+  const tagline = brief.tagline || '';
+  const stack = Array.isArray(brief.tech_stack) ? brief.tech_stack.filter(Boolean) : [];
+  if (summary) {
+    summary.innerHTML = `<strong>${esc(name)}</strong>`;
+    if (tagline) {
+      const line = document.createElement('div');
+      line.className = 'pi-analysis-tagline';
+      line.textContent = tagline;
+      summary.appendChild(line);
+    }
+  }
+  if (tags) {
+    tags.innerHTML = '';
+    const items = stack.length ? stack : ['未识别到技术栈'];
+    items.forEach((item) => {
+      const chip = document.createElement('span');
+      chip.className = 'pi-analysis-tag';
+      chip.textContent = String(item);
+      tags.appendChild(chip);
+    });
+  }
+  if (highlights) {
+    highlights.innerHTML = '';
+    const lines = [];
+    if (brief.root) lines.push(`仓库根目录：${brief.root}`);
+    const stats = brief.stats && typeof brief.stats === 'object' ? brief.stats : {};
+    if (stats.file_count != null) lines.push(`扫描文件数：${stats.file_count}`);
+    if (stats.total_lines != null) lines.push(`代码行数：${stats.total_lines}`);
+    if (brief.readme_excerpt) {
+      lines.push(`README 摘要：${String(brief.readme_excerpt).slice(0, 160)}`);
+    }
+    lines.forEach((line) => {
+      const li = document.createElement('li');
+      li.textContent = line;
+      highlights.appendChild(li);
+    });
+  }
+  if (empty) empty.hidden = true;
+  body.classList.remove('hidden');
+  body.hidden = false;
+}
+
+/** 步骤 1 主入口：POST /api/projects/analyze {path}。 */
+async function piAnalyzeProject() {
+  const input = document.getElementById('pi-repo-path');
+  const btn = document.getElementById('pi-analyze');
+  const repoPath = String(input?.value || '').trim();
+  if (!repoPath) {
+    showToast('请先填写项目仓库的本机绝对路径', 'error');
+    input?.focus();
+    return;
+  }
+  if (btn) btn.disabled = true;
+  try {
+    const data = await api('/api/projects/analyze', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: repoPath }),
+    });
+    piState.brief = data.brief || null;
+    renderProjectBrief(piState.brief);
+    showToast(`项目分析完成：${piState.brief?.name || repoPath}`, 'success');
+  } catch (err) {
+    piState.brief = null;
+    renderProjectBrief(null);
+    showToast(`项目分析失败：${err.message}`, 'error');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/** 绑定步骤 1 的交互（分析按钮 + 素材点击 / 拖放上传）。 */
+function bindProjectIpStepOne() {
+  const analyzeBtn = document.getElementById('pi-analyze');
+  const repoInput = document.getElementById('pi-repo-path');
+  analyzeBtn?.addEventListener('click', () => piAnalyzeProject());
+  repoInput?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      piAnalyzeProject();
+    }
+  });
+
+  const drop = document.getElementById('pi-asset-drop');
+  const fileInput = document.getElementById('pi-asset-input');
+  if (!drop) return;
+  drop.addEventListener('click', (e) => {
+    if (e.target === fileInput) return;
+    fileInput?.click();
+  });
+  drop.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      fileInput?.click();
+    }
+  });
+  drop.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    drop.classList.add('dragover');
+  });
+  drop.addEventListener('dragleave', () => drop.classList.remove('dragover'));
+  drop.addEventListener('drop', (e) => {
+    e.preventDefault();
+    drop.classList.remove('dragover');
+    const files = e.dataTransfer?.files;
+    if (files?.length) piUploadAssetFiles(files);
+  });
+  fileInput?.addEventListener('change', () => {
+    if (fileInput.files?.length) piUploadAssetFiles(fileInput.files);
+    fileInput.value = '';
+  });
+}
+
+/** 绑定 Studio 模式切换器：两个按钮 + 启动时按 localStorage 恢复。 */
+function bindStudioModeSwitch() {
+  document.querySelectorAll('.studio-mode-btn').forEach((btn) => {
+    btn.addEventListener('click', () => switchStudioMode(btn.dataset.mode));
+  });
+  switchStudioMode(piState.mode);
+}
 // ── Navigation ───────────────────────────────────────────────────────────────
 
 function switchView(viewName) {
@@ -1338,6 +1681,10 @@ function bindEvents() {
     if (state.view === 'creator') renderCreatorWaveform();
     if (state.view === 'workspace') renderWorkspaceWaveform();
   });
+
+  // Project IP：Studio 模式切换器 + 步骤 1（项目分析 / 素材上传）
+  bindStudioModeSwitch();
+  bindProjectIpStepOne();
 }
 
 // ── Boot ─────────────────────────────────────────────────────────────────────
