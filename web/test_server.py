@@ -346,8 +346,92 @@ class ServerTestCase(ServerHarness):
         self.assertTrue(body["message"])
 
     # ------------------------------------------------------------------ #
-    # health 扩展
+    # health 扩展（T14a：页面 init 探活入口）
     # ------------------------------------------------------------------ #
+    async def test_health_returns_200_and_never_leaks_plaintext_keys(self) -> None:
+        """GET /api/health 探活：200 + 关键布尔字段，响应体绝不含明文 Key。
+
+        这里不读仓库 ``.env``（用 mock 屏蔽 ``server.load_env``），
+        只通过临时环境变量注入哨兵值，断言响应文本里不出现明文。
+        """
+        env_names = (
+            "DEEPSEEK_API_KEY",
+            "FISH_AUDIO_API_KEY",
+            "MINIMAX_API_KEY",
+            "ELEVENLABS_API_KEY",
+        )
+        sentinels = {
+            "DEEPSEEK_API_KEY": "sk-deepseek-plaintext-sentinel-9f2b",
+            "FISH_AUDIO_API_KEY": "sk-fish-plaintext-sentinel-4c71",
+            "MINIMAX_API_KEY": "sk-minimax-plaintext-sentinel-a83d",
+            "ELEVENLABS_API_KEY": "sk-elevenlabs-plaintext-sentinel-70e5",
+        }
+        env_backup = {name: os.environ.get(name) for name in env_names}
+        try:
+            os.environ.update(sentinels)
+            # 屏蔽 .env 加载：断言只看进程环境里的哨兵值，不受仓库 .env 影响。
+            with mock.patch.object(web_server, "load_env", lambda *a, **kw: None):
+                resp = await self.client.get("/api/health")
+            self.assertEqual(resp.status, 200)
+
+            raw_text = await resp.text()
+            body = json.loads(raw_text)
+
+            # 探活必需的布尔字段（前端 loadHealth 直接消费）
+            self.assertIs(body.get("ok"), True)
+            for flag in ("hasDeepSeekKey", "hasFfmpeg", "hasRemotion", "hasYtDlp", "hasDemucs"):
+                self.assertIn(flag, body, f"health 缺少字段 {flag}")
+                self.assertIsInstance(body[flag], bool, f"{flag} 必须是布尔值")
+            for counter in ("templateCount", "bgmCount", "skillCount"):
+                self.assertIn(counter, body)
+                self.assertIsInstance(body[counter], int)
+
+            # voice_providers 只暴露 configured 布尔值
+            providers = body.get("voice_providers")
+            self.assertIsInstance(providers, dict)
+            self.assertEqual(set(providers), {"fish_audio", "minimax", "elevenlabs"})
+            for name, entry in providers.items():
+                self.assertEqual(set(entry), {"configured"}, f"{name} 只允许 configured 字段")
+                self.assertIsInstance(entry["configured"], bool)
+                self.assertTrue(entry["configured"], f"{name} 已配哨兵值，configured 应为 True")
+
+            # 响应文本里绝不出现明文 Key / 环境变量名
+            for name, sentinel in sentinels.items():
+                self.assertNotIn(sentinel, raw_text, f"{name} 明文泄漏到 health 响应体")
+            for name in env_names:
+                self.assertNotIn(name, raw_text, f"{name} 变量名不应出现在 health 响应体")
+        finally:
+            for name, value in env_backup.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+
+    async def test_health_ok_false_when_all_providers_unconfigured(self) -> None:
+        """未配置任何云端声纹 Key 时 health 仍返回 200，configured 全为 False。"""
+        env_names = (
+            "FISH_AUDIO_API_KEY",
+            "MINIMAX_API_KEY",
+            "ELEVENLABS_API_KEY",
+        )
+        env_backup = {name: os.environ.get(name) for name in env_names}
+        try:
+            for name in env_names:
+                os.environ.pop(name, None)
+            with mock.patch.object(web_server, "load_env", lambda *a, **kw: None):
+                resp = await self.client.get("/api/health")
+            self.assertEqual(resp.status, 200)
+            providers = (await resp.json())["voice_providers"]
+            for name, entry in providers.items():
+                self.assertEqual(set(entry), {"configured"})
+                self.assertFalse(entry["configured"], f"{name} 未配置时应为 False")
+        finally:
+            for name, value in env_backup.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+
     async def test_health_exposes_voice_provider_configured_flags_only(self) -> None:
         keys = {
             "fish_audio": "FISH_AUDIO_API_KEY",

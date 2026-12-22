@@ -139,8 +139,79 @@ function showToast(msg, type = 'info', duration = 0) {
   }, ttl);
 }
 
+// ── API 基址与统一请求封装（T14a）────────────────────────────────────────────
+//
+// 页面由 web/server.py 同源托管，因此 API 基址固定为空串：所有请求都发往
+// 「当前页面的 origin」，绝不硬编码 http://127.0.0.1:8765 之类的主机/端口
+// （换端口启动或反向代理时会连错后端）。
+const API_BASE = '';
+
+/** 单次请求超时（毫秒）：后端卡死时不能让 UI 永久转圈。 */
+const API_TIMEOUT_MS = 10000;
+
+/** 网络层失败（服务未启动 / 断网 / 超时）的统一中文提示。 */
+const API_UNREACHABLE_MESSAGE = '无法连接后端，请运行 start_web.sh 启动服务';
+
+/** 统一 toast 去重窗口（毫秒）：断网时多个并发请求只提示一次，避免刷屏。 */
+const API_UNREACHABLE_TOAST_WINDOW_MS = 3000;
+
+/** 上次弹出「无法连接后端」toast 的时间戳。 */
+let lastUnreachableToastAt = 0;
+
+/** 弹一次「无法连接后端」toast（窗口内去重）。 */
+function apiToastUnreachableOnce() {
+  const now = Date.now();
+  if (now - lastUnreachableToastAt < API_UNREACHABLE_TOAST_WINDOW_MS) return;
+  lastUnreachableToastAt = now;
+  if (typeof showToast === 'function') showToast(API_UNREACHABLE_MESSAGE, 'error');
+}
+
+/** 把 (base, path) 拼成请求 URL：path 已是绝对 URL 时原样返回。 */
+function apiResolveUrl(path, base = API_BASE) {
+  const raw = String(path ?? '');
+  if (/^https?:\/\//i.test(raw)) return raw;
+  const prefix = String(base ?? '').replace(/\/+$/, '');
+  if (!prefix) return raw.startsWith('/') || raw === '' ? raw : `/${raw}`;
+  return `${prefix}${raw.startsWith('/') ? raw : `/${raw}`}`;
+}
+
+/**
+ * 统一 fetch 封装：合成 API 基址、注入 10 秒 AbortController 超时，
+ * 并在网络层失败（服务未启动 / 断网 / 超时）时统一弹出中文 toast。
+ *
+ * 注意：只在「fetch 本身抛错」（网络不可达、被 abort）时 toast；
+ * HTTP 4xx/5xx 仍由调用方按业务语义处理（例如 422 字段级错误渲染）。
+ * @param {string} path 相对路径（如 '/api/health'）或绝对 URL
+ * @param {RequestInit} options 透传给 fetch 的选项
+ * @param {string} base API 基址，默认同源 API_BASE
+ */
+async function apiFetch(path, options = {}, base = API_BASE) {
+  const url = apiResolveUrl(path, base);
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), API_TIMEOUT_MS) : null;
+  // silent：探活等场景静默失败（由调用方给出更具体的指引），不弹统一 toast。
+  const { silent = false, ...init } = options;
+  if (controller && !init.signal) init.signal = controller.signal;
+  try {
+    return await fetch(url, init);
+  } catch (err) {
+    const aborted = Boolean(err) && (err.name === 'AbortError' || err.code === 20);
+    const wrapped = new Error(
+      aborted
+        ? `${API_UNREACHABLE_MESSAGE}（请求超时 ${API_TIMEOUT_MS / 1000} 秒）`
+        : API_UNREACHABLE_MESSAGE,
+    );
+    wrapped.code = aborted ? 'API_TIMEOUT' : 'API_UNREACHABLE';
+    wrapped.cause = err;
+    if (!silent) apiToastUnreachableOnce();
+    throw wrapped;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function api(url, options = {}) {
-  const res = await fetch(url, options);
+  const res = await apiFetch(url, options);
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     // 项目接口统一返回 {error: 错误码, message: 中文诊断}：优先展示中文诊断，
@@ -2856,10 +2927,136 @@ function bindProjectIpStepThree() {
 
 
 
+// ── 后端连通性探活与横幅（T14a）──────────────────────────────────────────────
+//
+// index.html 锁定不改，因此横幅节点在失败时惰性创建并插到顶栏 .topbar 末尾；
+// 探活成功（或后端恢复）时立即移除，避免误报常驻。
+
+/** 惰性创建/复用的横幅节点 id（便于测试与验收断言）。 */
+const BACKEND_BANNER_ID = 'backendBanner';
+
+/** 最近一次探活结果：null 表示尚未探活。 */
+let backendReachable = null;
+
+/** 一次性注入横幅内联样式（styles.css 不在本任务可改范围，保证横幅始终可见）。 */
+function backendBannerStyleOnce() {
+  if (document.getElementById('backendBannerStyle')) return;
+  const style = document.createElement('style');
+  style.id = 'backendBannerStyle';
+  style.textContent = `
+    #backendBanner {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin: 0;
+      padding: 10px 16px;
+      background: rgba(180, 45, 45, 0.92);
+      color: #fff;
+      font-size: 13px;
+      line-height: 1.5;
+      position: relative;
+      z-index: 20;
+    }
+    #backendBanner .backend-banner-dot { color: #ffd7d7; }
+    #backendBanner .backend-banner-text { font-weight: 700; }
+    #backendBanner .backend-banner-hint code {
+      background: rgba(255, 255, 255, 0.18);
+      border-radius: 4px;
+      padding: 1px 5px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+  `;
+  (document.head || document.body).appendChild(style);
+}
+
+/** 惰性创建 #backendBanner 并挂到顶栏；找不到 .topbar 时挂到 body 顶部。 */
+function backendBannerEnsure() {
+  let banner = document.getElementById(BACKEND_BANNER_ID);
+  if (banner) return banner;
+  backendBannerStyleOnce();
+  banner = document.createElement('div');
+  banner.id = BACKEND_BANNER_ID;
+  banner.setAttribute('role', 'alert');
+  banner.dataset.state = 'down';
+  banner.innerHTML = `
+    <span class="backend-banner-dot" aria-hidden="true">●</span>
+    <span class="backend-banner-text">后端未启动</span>
+    <span class="backend-banner-hint">
+      请在项目根目录运行 <code>bash start_web.sh</code>（或 <code>./start_web.sh</code>）启动服务，
+      然后刷新本页面；服务默认监听 http://127.0.0.1:8765。
+    </span>
+    <button type="button" class="btn btn-ghost btn-sm" id="backendBannerRetry">重新检测</button>
+  `;
+  const host = document.querySelector('.topbar') || document.body;
+  host.appendChild(banner);
+  const retry = banner.querySelector('#backendBannerRetry');
+  if (retry) {
+    retry.addEventListener('click', async () => {
+      retry.disabled = true;
+      const health = await apiProbeHealth();
+      if (health) {
+        // 后端恢复：横幅已被移除，补齐首屏数据。
+        if (typeof loadHealth === 'function') await loadHealth();
+      } else if (retry.isConnected) {
+        retry.disabled = false;
+      }
+    });
+  }
+  return banner;
+}
+
+/** 探活失败：显示「后端未启动」横幅（不静默空白）。 */
+function backendBannerShow() {
+  backendReachable = false;
+  backendBannerEnsure();
+}
+
+/** 探活成功：移除横幅。 */
+function backendBannerHide() {
+  backendReachable = true;
+  const banner = document.getElementById(BACKEND_BANNER_ID);
+  if (banner) banner.remove();
+}
+
+/**
+ * 页面初始化探活：GET /api/health。
+ * 失败（服务未启动 / 断网 / 超时）时显示横幅，且不重复弹错误 toast
+ * （横幅本身就是可执行的启动指引，避免与各 load 的错误提示刷屏）。
+ * @returns {Promise<object|null>} 探活成功返回 health 响应体，失败返回 null
+ */
+async function apiProbeHealth() {
+  try {
+    // 探活静默：失败时由横幅给出可执行指引，不再弹一次 toast 刷屏。
+    const res = await apiFetch('/api/health', { method: 'GET', silent: true });
+    if (!res.ok) {
+      backendBannerShow();
+      return null;
+    }
+    const data = await res.json().catch(() => null);
+    if (!data || data.ok === false) {
+      backendBannerShow();
+      return null;
+    }
+    backendBannerHide();
+    return data;
+  } catch (err) {
+    backendBannerShow();
+    return null;
+  }
+}
+
 // ── Boot ─────────────────────────────────────────────────────────────────────
 
 async function boot() {
   bindEvents();
+  // 探活先行：后端未启动时立刻显示 #backendBanner 启动指引，而不是静默空白。
+  const health = await apiProbeHealth();
+  if (!health) {
+    const pills = document.getElementById('healthPills');
+    if (pills) pills.innerHTML = '<span class="pill pill-warn">服务连接异常</span>';
+    return;
+  }
   await Promise.all([loadHealth(), loadThemes(), loadBgms(), loadTemplates(), loadSkills(), loadJobs()]);
 }
 
@@ -3191,7 +3388,7 @@ async function ipSubmitProfile() {
   const method = editingId ? 'PUT' : 'POST';
   try {
     // 这里刻意不走 api()：需要拿到 422 响应体里的 fields 做字段级错误渲染。
-    const res = await fetch(url, {
+    const res = await apiFetch(url, {
       method,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -3248,7 +3445,7 @@ async function ipDeleteProfile() {
   const delBtn = document.getElementById('ip-profile-delete');
   if (delBtn) delBtn.disabled = true;
   try {
-    const res = await fetch(`/api/ip-profiles/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const res = await apiFetch(`/api/ip-profiles/${encodeURIComponent(id)}`, { method: 'DELETE' });
     if (!res.ok) {
       let data = {};
       try {
@@ -3634,7 +3831,7 @@ async function ipUploadProfileAvatar() {
   // part 名固定为 file：服务端 handle_upload_ip_profile_avatar 只认这个名字。
   form.append('file', file, file.name);
   try {
-    const res = await fetch(`/api/ip-profiles/${encodeURIComponent(profileId)}/avatar`, {
+    const res = await apiFetch(`/api/ip-profiles/${encodeURIComponent(profileId)}/avatar`, {
       method: 'POST',
       body: form,
     });
