@@ -2230,6 +2230,124 @@ class RendersListTestCase(ServerHarness):
         self.assertEqual(web_server._format_render_size(2048), "2 KB")
         self.assertEqual(web_server._format_render_size(3 * 1024 * 1024), "3.0 MB")
 
+class FatalErrorFallbackStructureTest(unittest.TestCase):
+    """``web/static/app.js`` 初始化兜底结构回归（T15a）。
+
+    本类只读 ``app.js`` 源码做静态结构断言（不执行 JS、不依赖浏览器）：
+    * localStorage 的 Studio 模式读取必须走白名单校验，非法脏值一律回退
+      ``vibemotion``，且 ``piState.mode`` 不再直接吞原始 localStorage 值；
+    * 全局 ``error`` / ``unhandledrejection`` 监听必须已注册，且注册调用早于
+      ``boot()``，否则初始化阶段崩掉时用户只会看到静默空白；
+    * 兜底渲染函数 ``renderFatalError`` 存在且会惰性创建 ``#fatalErrorBar``
+      （index.html / styles.css 零改动，节点由 DOM API 现场造）。
+    """
+
+    APP_JS = WEB_DIR / "static" / "app.js"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.source = cls.APP_JS.read_text(encoding="utf-8")
+
+    def test_app_js_exists_and_is_nonempty(self) -> None:
+        self.assertTrue(self.APP_JS.is_file(), f"缺少前端主脚本：{self.APP_JS}")
+        self.assertGreater(len(self.source), 10_000, "app.js 内容异常偏短，疑似被截断")
+
+    def test_studio_mode_read_goes_through_whitelist_helper(self) -> None:
+        """piState.mode 不得再直接吞 localStorage 原始值，必须走 readStudioMode()。"""
+        # 旧写法（无白名单）：直接 getItem(...) || 'vibemotion' —— 非法脏值会原样进入状态
+        self.assertNotIn(
+            "localStorage.getItem(PI_MODE_STORAGE_KEY) || 'vibemotion'",
+            self.source,
+            "piState.mode 仍直读 localStorage 脏值，未做白名单校验",
+        )
+        self.assertIn("mode: readStudioMode(),", self.source)
+        # 白名单数据源仍与 switchStudioMode 共用 PI_MODES（'vibemotion'/'project-ip'）
+        self.assertIn("const PI_MODES = ['vibemotion', 'project-ip'];", self.source)
+        self.assertIn("function readStudioMode()", self.source)
+
+    def test_read_studio_mode_whitelist_and_fallback_are_guarded(self) -> None:
+        """白名单校验 + try 包裹 + 非法值回退 vibemotion 三件套必须齐备。"""
+        body = self.source.split("function readStudioMode()", 1)[1].split("\n}", 1)[0]
+        self.assertIn("PI_MODES.includes(mode)", body, "readStudioMode 缺少 PI_MODES 白名单校验")
+        self.assertIn("'vibemotion'", body, "readStudioMode 缺少 vibemotion 兜底回退")
+        self.assertIn("try {", body, "readStudioMode 未包裹 try：隐私模式下 localStorage 抛错会拖崩初始化")
+        self.assertIn("catch (err)", body)
+        self.assertIn("PI_MODE_STORAGE_KEY", body)
+
+    def test_global_error_and_rejection_listeners_registered(self) -> None:
+        for event_name in ("'error'", "'unhandledrejection'"):
+            self.assertIn(
+                f"window.addEventListener({event_name}",
+                self.source,
+                f"缺少 window 级 {event_name} 监听注册",
+            )
+        self.assertIn("function piInstallFatalErrorFallback()", self.source)
+
+    def test_listener_install_runs_before_boot(self) -> None:
+        """兜底注册必须在 boot() 之前执行，否则初始化异常无人接管。"""
+        install_at = self.source.find("piInstallFatalErrorFallback();")
+        boot_at = self.source.find("\nboot();")
+        self.assertGreater(install_at, -1, "piInstallFatalErrorFallback() 未被调用")
+        self.assertGreater(boot_at, -1, "未找到 boot() 调用")
+        self.assertLess(install_at, boot_at, "全局兜底监听注册晚于 boot()，初始化异常会被漏掉")
+
+    def test_render_fatal_error_lazily_creates_fatal_error_bar(self) -> None:
+        self.assertIn("function renderFatalError(msg, detail)", self.source)
+        self.assertIn("function ensureFatalErrorBar()", self.source)
+        self.assertIn("'fatalErrorBar'", self.source, "#fatalErrorBar 节点 id 缺失")
+        # 只查不建：先 getElementById，再 createElement —— 证明是“惰性创建”而非依赖 HTML 预置
+        ensure_body = self.source.split("function ensureFatalErrorBar()", 1)[1].split("\n}", 1)[0]
+        self.assertIn("getElementById(PI_FATAL_ERROR_BAR_ID)", ensure_body)
+        self.assertIn("createElement('div')", ensure_body)
+        self.assertIn("bar.id = PI_FATAL_ERROR_BAR_ID", ensure_body)
+        self.assertLess(
+            ensure_body.find("getElementById(PI_FATAL_ERROR_BAR_ID)"),
+            ensure_body.find("createElement('div')"),
+            "ensureFatalErrorBar 应先探测既有节点再创建（保证惰性且幂等）",
+        )
+
+    def test_fatal_error_bar_renders_readable_message(self) -> None:
+        """兜底提示必须是人可读中文文案，且不静默吞掉（不是空白渲染）。"""
+        render_body = self.source.split("function renderFatalError(msg, detail)", 1)[1].split("\n}", 1)[0]
+        self.assertIn("页面脚本异常", render_body, "renderFatalError 未输出可读中文错误文案")
+        self.assertIn("textContent", render_body, "renderFatalError 必须用 textContent 渲染（防 XSS）")
+        self.assertIn("ensureFatalErrorBar()", render_body)
+        # 兜底自身不得抛错，否则会再次触发全局 error 形成循环
+        self.assertIn("try {", render_body)
+        self.assertIn("catch (err)", render_body)
+
+    def test_fatal_error_bar_does_not_break_vibemotion_views(self) -> None:
+        """兜底只追加提示条：不得隐藏/移除既有视图，也不得重定向跳转。"""
+        render_region = self.source.split("function renderFatalError(msg, detail)", 1)[1]
+        render_region = render_region.split("piInstallFatalErrorFallback();", 1)[0]
+        for forbidden in ("location.href", "location.replace", "location.reload", ".remove()\n"):
+            self.assertNotIn(
+                forbidden,
+                render_region,
+                f"兜底逻辑不得包含 {forbidden!r}：会打断 VibeMotion 工作流",
+            )
+        self.assertNotIn("view-project-ip", render_region, "兜底逻辑不应触碰 Project IP 视图显隐")
+
+    def test_index_html_and_styles_carry_no_fatal_bar_prebuilt_node(self) -> None:
+        """#fatalErrorBar 由 JS 惰性创建：HTML/CSS 不允许预置该节点（零改动边界）。"""
+        index_html = (WEB_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        styles_css = (WEB_DIR / "static" / "styles.css").read_text(encoding="utf-8")
+        self.assertNotIn("fatalErrorBar", index_html, "index.html 不应预置 #fatalErrorBar（T15a 边界：零改动 HTML）")
+        self.assertNotIn("fatalErrorBar", styles_css, "styles.css 不应新增 #fatalErrorBar 规则（T15a 边界：零改动 CSS）")
+
+    def test_existing_t13_features_untouched(self) -> None:
+        """T13 系列已交付入口必须仍在（防止兜底改造误删既有逻辑）。"""
+        for marker in (
+            "function switchStudioMode(mode)",
+            "function normalizeStudioMode(mode)",
+            "function bindStudioModeSwitch()",
+            "function piValidateAssetFile(",
+            "function piEdgeTtsApplySubmitGuard()",
+        ):
+            self.assertIn(marker, self.source, f"T13 既有入口被破坏：{marker}")
+
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

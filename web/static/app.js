@@ -74,7 +74,8 @@ const PI_IMAGE_ASSET_EXTENSIONS = ['png', 'jpg', 'jpeg', 'webp'];
 const PI_ASSET_URL_PREFIX = '/api/projects/assets/';
 
 const piState = {
-  mode: localStorage.getItem(PI_MODE_STORAGE_KEY) || 'vibemotion',
+  // T15a：统一走 readStudioMode() 白名单校验（脏值一律回退 'vibemotion'）
+  mode: readStudioMode(),
   brief: null,
   assets: [],
   plan: null,
@@ -91,6 +92,164 @@ const piState = {
   renderRatio: 0,
   renderResultUrl: '',
 };
+
+// ── 初始化兜底（T15a）：localStorage 白名单回退 + 全局异常渲染 ────────────────
+/** 致命错误条节点 id（惰性创建，index.html / styles.css 零改动）。 */
+const PI_FATAL_ERROR_BAR_ID = 'fatalErrorBar';
+/** 致命错误条最多保留的条数：避免同一异常刷屏把页面顶掉。 */
+const PI_FATAL_ERROR_MAX_ROWS = 3;
+/**
+ * 读取 Studio 模式并做白名单校验：非 'vibemotion' / 'project-ip' 一律回退
+ * 'vibemotion'。脏值（非法字符串、JSON 串、数字、null）与 localStorage 不可用
+ * 都不得让初始化崩溃——try 包裹与白名单校验是同一个约束的两面。
+ * @returns {string} 'vibemotion' 或 'project-ip'
+ */
+function readStudioMode() {
+  let raw = null;
+  try {
+    raw = localStorage.getItem(PI_MODE_STORAGE_KEY);
+  } catch (err) {
+    /* 隐私模式 / 无 localStorage：直接走白名单兜底 */
+    return 'vibemotion';
+  }
+  const mode = typeof raw === 'string' ? raw.trim() : '';
+  return PI_MODES.includes(mode) ? mode : 'vibemotion';
+}
+
+/**
+ * 惰性创建并返回 #fatalErrorBar 容器。
+ * index.html / styles.css 均不改动：节点不存在时用 DOM API 现场造一个，样式走
+ * 内联（sticky 顶部 + 深色底 + 可点关闭），插在 #toastContainer 之前，避免与
+ * 既有 toast 定位抢层。
+ * @returns {HTMLElement|null}
+ */
+function ensureFatalErrorBar() {
+  const doc = typeof document !== 'undefined' ? document : null;
+  if (!doc || !doc.body) return null;
+  let bar = doc.getElementById(PI_FATAL_ERROR_BAR_ID);
+  if (bar) return bar;
+
+  bar = doc.createElement('div');
+  bar.id = PI_FATAL_ERROR_BAR_ID;
+  bar.setAttribute('role', 'alert');
+  bar.setAttribute('aria-live', 'assertive');
+  bar.style.cssText = [
+    'position:sticky',
+    'top:0',
+    'z-index:9999',
+    'display:flex',
+    'flex-direction:column',
+    'gap:4px',
+    'padding:10px 16px',
+    'background:#3b1216',
+    'border-bottom:1px solid #f48c56',
+    'color:#ffdede',
+    'font-size:13px',
+    'line-height:1.5',
+    'font-family:inherit',
+  ].join(';');
+  const toastBox = doc.getElementById('toastContainer');
+  if (toastBox && toastBox.parentNode) {
+    toastBox.parentNode.insertBefore(bar, toastBox);
+  } else {
+    doc.body.appendChild(bar);
+  }
+  return bar;
+}
+
+/**
+ * 全局致命错误兜底渲染：把未捕获异常渲染成可读中文提示，而不是静默空白。
+ * VibeMotion 工作流保持可用——只追加一条提示条，不隐藏任何既有视图，也不
+ * 重定向 / 不阻塞事件循环。
+ * @param {string} msg 可读错误文案
+ * @param {string} [detail] 可选上下文（来源文件名 / 堆栈首行）
+ */
+function renderFatalError(msg, detail) {
+  try {
+    const bar = ensureFatalErrorBar();
+    if (!bar) return;
+
+    const text = String(msg == null ? '' : msg).trim() || '未知脚本错误';
+    const extra = String(detail == null ? '' : detail).trim();
+    const row = document.createElement('div');
+    row.className = 'fatal-error-row';
+    row.style.cssText = 'display:flex;gap:10px;align-items:flex-start;justify-content:space-between';
+
+    const body = document.createElement('span');
+    body.textContent = extra
+      ? `⚠ 页面脚本异常：${text}（${extra}）`
+      : `⚠ 页面脚本异常：${text}`;
+    row.appendChild(body);
+
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.textContent = '关闭';
+    close.style.cssText = 'flex:0 0 auto;cursor:pointer;background:transparent;'
+      + 'border:1px solid currentColor;border-radius:4px;color:inherit;font:inherit;padding:0 8px';
+    close.addEventListener('click', () => {
+      row.remove();
+      if (bar.querySelectorAll('.fatal-error-row').length === 0) bar.remove();
+    });
+    row.appendChild(close);
+    bar.appendChild(row);
+
+    // 只保留最近若干条：异常刷屏时把最早的挤掉，避免页面被顶下去。
+    const rows = bar.querySelectorAll('.fatal-error-row');
+    for (let i = 0; i < rows.length - PI_FATAL_ERROR_MAX_ROWS; i += 1) {
+      rows[i].remove();
+    }
+  } catch (err) {
+    /* 兜底渲染自身绝不能抛错，否则会再次触发全局 error 形成死循环 */
+  }
+}
+
+/** 把错误对象 / 字符串归一成 {message, detail}，供 renderFatalError 展示。 */
+function piFormatFatalPayload(reason) {
+  if (reason instanceof Error) {
+    const firstFrame = String(reason.stack || '').split('\n')[1] || '';
+    return { message: reason.message || reason.name || '未知脚本错误', detail: firstFrame.trim() };
+  }
+  if (typeof reason === 'string') return { message: reason, detail: '' };
+  try {
+    return { message: JSON.stringify(reason), detail: '' };
+  } catch (err) {
+    return { message: String(reason), detail: '' };
+  }
+}
+
+/**
+ * 注册 window 级 error / unhandledrejection 监听（幂等，只挂一次）。
+ * 幂等标记挂在函数对象自身（piInstallFatalErrorFallback._bound）而不是 `let`
+ * 变量上：本函数会在文件顶部被调用，此时模块级 `let` 还处于 TDZ，读写它会
+ * 直接抛 ReferenceError。
+ */
+function piInstallFatalErrorFallback() {
+  if (piInstallFatalErrorFallback._bound) return;
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+  piInstallFatalErrorFallback._bound = true;
+
+  window.addEventListener('error', (event) => {
+    const err = event && event.error;
+    if (err instanceof Error) {
+      const { message, detail } = piFormatFatalPayload(err);
+      renderFatalError(message, detail || (event && event.filename ? `来源 ${event.filename}` : ''));
+      return;
+    }
+    // 资源加载失败也会走到这里：只处理带可读 message 的事件，避免噪音刷屏。
+    if (event && event.message) {
+      renderFatalError(event.message, event.filename ? `来源 ${event.filename}` : '');
+    }
+  });
+
+  window.addEventListener('unhandledrejection', (event) => {
+    const { message, detail } = piFormatFatalPayload(event && event.reason);
+    renderFatalError(message, detail);
+  });
+}
+
+// 尽早注册：紧随兜底实现定义之后立刻挂载，早于其余模块级副作用与 boot()，
+// 保证后续初始化阶段的未捕获异常都能渲染成可读提示而不是静默空白。
+piInstallFatalErrorFallback();
 
 // ── Utilities ────────────────────────────────────────────────────────────────
 
