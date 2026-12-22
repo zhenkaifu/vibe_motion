@@ -6,8 +6,8 @@
   <title>BeatTemplate Studio · 音乐节拍科普视频模版工作台</title>
   <link rel="stylesheet" href="/static/styles.css?v=5" />
 </head>
-<body>
-  <div class="app-shell">
+<body data-studio-mode="vibemotion">
+  <div class="app-shell" id="appShell" data-studio-mode="vibemotion">
     <header class="topbar">
       <div class="brand" id="brandHome" role="button" tabindex="0">
         <span class="brand-mark">◈</span>
@@ -15,6 +15,32 @@
           <div class="brand-title">BEAT TEMPLATE STUDIO</div>
           <div class="brand-sub">Anything2Explainer · 音乐节拍驱动的科普视频模版</div>
         </div>
+      </div>
+
+      <!-- 双模式 Studio 切换器：VibeMotion 科普 / Project IP 发布 -->
+      <div class="studio-mode-switch" id="studio-mode-switch" role="tablist" aria-label="Studio 工作模式">
+        <button
+          type="button"
+          class="studio-mode-btn active"
+          id="studioModeVibemotion"
+          data-mode="vibemotion"
+          role="tab"
+          aria-selected="true"
+        >
+          <span class="studio-mode-btn-label">VibeMotion 科普</span>
+          <span class="studio-mode-btn-sub">音乐节拍驱动 · 任意主题科普成片</span>
+        </button>
+        <button
+          type="button"
+          class="studio-mode-btn"
+          id="studioModeProjectIp"
+          data-mode="project-ip"
+          role="tab"
+          aria-selected="false"
+        >
+          <span class="studio-mode-btn-label">Project IP 发布</span>
+          <span class="studio-mode-btn-sub">仓库洞察 · IP 口播宣发片</span>
+        </button>
       </div>
 
       <nav class="nav-tabs" aria-label="主导航">
@@ -28,6 +54,11 @@
 
       <div class="status-pills" id="healthPills">
         <span class="pill pill-muted">检测环境中…</span>
+      </div>
+
+      <!-- 次级入口：IP 声纹库（Project IP 档案与声纹管理） -->
+      <div class="topbar-secondary" id="studioSecondary">
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-ip-profiles">IP 声纹库</button>
       </div>
     </header>
 
@@ -452,12 +483,325 @@
 
         <div class="history-list" id="historyList"></div>
       </section>
+
+      <!-- 5. Project IP 发布（三步工作流：导入项目 → 审校分镜 → 渲染成片） -->
+      <section class="view" id="view-project-ip" hidden>
+        <div class="section-header pi-header">
+          <div>
+            <div class="eyebrow">PROJECT IP RELEASE · REPO TO LAUNCH VIDEO</div>
+            <h2>把开源项目变成一个 IP 的发布短片</h2>
+            <p class="muted">
+              导入本地项目仓库，AI 读出真实洞察与亮点，再按你的 IP 人设生成分镜脚本，最后渲染成带声纹口播的竖屏宣发片。
+            </p>
+          </div>
+          <div class="pi-header-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="pi-profile-manage">IP 档案管理</button>
+          </div>
+        </div>
+
+        <ol class="pi-steps" id="pi-steps" aria-label="Project IP 三步工作流">
+          <li class="pi-step-item active" data-step="1">
+            <span class="pi-step-index">1</span>
+            <span class="pi-step-label">导入项目</span>
+          </li>
+          <li class="pi-step-item" data-step="2">
+            <span class="pi-step-index">2</span>
+            <span class="pi-step-label">审校分镜</span>
+          </li>
+          <li class="pi-step-item" data-step="3">
+            <span class="pi-step-index">3</span>
+            <span class="pi-step-label">渲染成片</span>
+          </li>
+        </ol>
+
+        <div class="pi-workflow">
+          <!-- 步骤 1：导入项目 -->
+          <div class="panel pi-panel" id="pi-step-import" data-step="1">
+            <div class="panel-title-row">
+              <div>
+                <div class="eyebrow">STEP 1 · IMPORT PROJECT</div>
+                <h3>导入项目与 IP 人设</h3>
+              </div>
+              <span class="muted-sm" id="pi-import-hint">填本机仓库绝对路径，或先把仓库拖到素材区</span>
+            </div>
+
+            <div class="pi-form-row">
+              <div class="form-group pi-path-group">
+                <label for="pi-repo-path">项目仓库路径</label>
+                <input
+                  id="pi-repo-path"
+                  class="pi-input"
+                  type="text"
+                  placeholder="例如：/Users/you/projects/my-awesome-repo"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <div class="muted-sm" id="pi-repo-path-tip">仅读取本机已有仓库目录，不会上传或修改任何代码文件。</div>
+              </div>
+              <div class="pi-form-actions">
+                <button type="button" class="btn btn-gold pi-primary" id="pi-analyze">✦ 分析项目</button>
+              </div>
+            </div>
+
+            <div class="pi-drop-row">
+              <!-- 拖放区：点击与 dragover/drop 由 app.js 绑定（不发请求，仅做本地文件收集） -->
+              <div class="pi-dropzone upload-dropzone" id="pi-asset-drop" tabindex="0" role="button" aria-label="点击选择或拖入项目素材">
+                <input
+                  type="file"
+                  id="pi-asset-input"
+                  class="pi-file-input"
+                  multiple
+                  hidden
+                  accept=".png,.jpg,.jpeg,.webp,.gif,.svg,.mp4,.mov,.webm,.mp3,.wav,.m4a,.pdf"
+                />
+                <div class="upload-icon">▣</div>
+                <div class="upload-title" id="pi-asset-drop-title">点击选择素材，或把截图 / 演示视频拖到这里</div>
+                <div class="upload-sub">支持 PNG / JPG / WEBP / MP4 / WEBM / MP3 / WAV，单文件不超过 5MB，最多 5 个</div>
+              </div>
+              <ul class="pi-asset-list" id="pi-asset-list" aria-live="polite"></ul>
+              <div class="pi-asset-empty empty-state" id="pi-asset-empty">
+                <h3>还没有素材</h3>
+                <p class="muted">拖入截图或演示视频，分镜里会优先用这些真实画面素材。</p>
+              </div>
+            </div>
+
+            <div class="pi-form-row">
+              <div class="form-group">
+                <label for="pi-profile-select">选用 IP 档案（人设 + 声纹）</label>
+                <select id="pi-profile-select" class="pi-select"></select>
+                <div class="muted-sm" id="pi-profile-hint">还没有 IP 档案？点右上角「IP 声纹库」创建人设并克隆声音。</div>
+              </div>
+            </div>
+
+            <div class="pi-analysis" id="pi-analysis">
+              <div class="pi-analysis-empty" id="pi-analysis-empty">
+                <div class="empty-icon">◈</div>
+                <h3>项目洞察会显示在这里</h3>
+                <p class="muted">分析完成后，这里会呈现项目定位、技术亮点、目标人群与可用的画面素材。</p>
+              </div>
+              <div class="pi-analysis-body hidden" id="pi-analysis-body">
+                <div class="pi-analysis-summary" id="pi-analysis-summary"></div>
+                <div class="pi-analysis-tags" id="pi-analysis-tags"></div>
+                <ul class="pi-analysis-highlights" id="pi-analysis-highlights"></ul>
+              </div>
+            </div>
+          </div>
+
+          <!-- 步骤 2：审校分镜 -->
+          <div class="panel pi-panel" id="pi-step-scenes" data-step="2">
+            <div class="panel-title-row">
+              <div>
+                <div class="eyebrow">STEP 2 · REVIEW STORYBOARD</div>
+                <h3>审校分镜脚本</h3>
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" id="pi-regen-plan">↻ 重新生成分镜</button>
+            </div>
+
+            <div class="pi-options-row">
+              <div class="form-group pi-option">
+                <label for="pi-aspect">画面比例</label>
+                <select id="pi-aspect" class="pi-select">
+                  <option value="9:16" selected>9:16 · 竖屏（抖音 / 视频号 / Shorts）</option>
+                  <option value="16:9">16:9 · 横屏（B站 / YouTube）</option>
+                  <option value="1:1">1:1 · 方图</option>
+                </select>
+              </div>
+              <div class="form-group pi-option">
+                <label for="pi-duration">目标时长</label>
+                <select id="pi-duration" class="pi-select">
+                  <option value="15s">15s · 极速钩子</option>
+                  <option value="30s" selected>30s · 标准宣发</option>
+                  <option value="45s">45s · 讲透亮点</option>
+                  <option value="60s">60s · 深度拆解</option>
+                </select>
+              </div>
+              <div class="pi-option-action">
+                <button type="button" class="btn btn-gold pi-primary" id="pi-gen-plan">✦ 生成分镜方案</button>
+              </div>
+            </div>
+
+            <div class="pi-status-line" id="pi-plan-status" aria-live="polite"></div>
+
+            <div class="pi-scenes-list" id="pi-scenes"></div>
+            <div class="pi-scenes-empty empty-state" id="pi-scenes-empty">
+              <div class="empty-icon">✦</div>
+              <h3>还没有分镜</h3>
+              <p class="muted">先在上面选好比例与时长，点「生成分镜方案」，每一幕的文案、画面与素材都能在这里逐条审校。</p>
+            </div>
+          </div>
+
+          <!-- 步骤 3：渲染成片 -->
+          <div class="panel pi-panel" id="pi-step-render" data-step="3">
+            <div class="panel-title-row">
+              <div>
+                <div class="eyebrow">STEP 3 · RENDER &amp; PUBLISH</div>
+                <h3>渲染成片并导出</h3>
+              </div>
+              <span class="status-badge" id="pi-render-badge">待渲染</span>
+            </div>
+
+            <div class="pi-render-options">
+              <label class="toggle-inline pi-toggle">
+                <input type="checkbox" id="pi-bgm-toggle" checked />
+                <span>启用背景音乐（BGM 自动压低，突出 IP 口播）</span>
+              </label>
+              <button type="button" class="btn btn-gold btn-lg pi-primary" id="pi-start-render">▶ 渲染成片</button>
+            </div>
+
+            <div class="pi-progress" id="pi-progress" aria-live="polite">
+              <div class="pi-progress-bar">
+                <div class="pi-progress-fill" id="pi-progress-fill" style="width: 0%"></div>
+              </div>
+              <div class="pi-progress-meta">
+                <span class="pi-progress-stage" id="pi-progress-stage">等待开始</span>
+                <span class="pi-progress-pct" id="pi-progress-pct">0%</span>
+              </div>
+              <div class="pi-progress-stages" id="pi-progress-stages">
+                <span class="pi-progress-step" data-stage="analyze">分析项目</span>
+                <span class="pi-progress-step" data-stage="script">生成分镜</span>
+                <span class="pi-progress-step" data-stage="voice">合成配音</span>
+                <span class="pi-progress-step" data-stage="render">渲染成片</span>
+              </div>
+            </div>
+
+            <div class="pi-result hidden" id="pi-result">
+              <div class="pi-result-video">
+                <video id="pi-video" controls playsinline></video>
+              </div>
+              <div class="pi-result-actions">
+                <div class="muted-sm" id="pi-result-meta"></div>
+                <a class="btn btn-gold btn-sm" id="pi-download" download>↓ 下载成片 MP4</a>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
     </main>
   </div>
 
   <!-- 全局隐藏音频播放器（用于试听 BGM 并驱动波形游标） -->
   <audio id="globalAudio" preload="metadata"></audio>
   <div class="toast-container" id="toastContainer"></div>
+
+  <!-- IP 档案弹窗：人设字段 / 头像 / 干声克隆 / 试听 / 档案列表 -->
+  <div class="pi-modal-backdrop" id="ip-profile-modal" hidden role="dialog" aria-modal="true" aria-labelledby="ip-profile-modal-title">
+    <div class="pi-modal">
+      <div class="pi-modal-head">
+        <div>
+          <div class="eyebrow">IP VOICE &amp; PERSONA LIBRARY</div>
+          <h3 id="ip-profile-modal-title">IP 声纹库</h3>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="ip-profile-modal-close" aria-label="关闭 IP 声纹库">✕ 关闭</button>
+      </div>
+
+      <div class="pi-modal-body">
+        <!-- 档案列表 -->
+        <aside class="pi-profile-list-col">
+          <div class="panel-title-row">
+            <h4>已保存的 IP 档案</h4>
+            <button type="button" class="btn btn-ghost btn-sm" id="ip-profile-new">＋ 新建档案</button>
+          </div>
+          <div class="pi-profile-list" id="ip-profile-list"></div>
+          <div class="empty-state pi-profile-empty" id="ip-profile-empty">
+            <h3>还没有 IP 档案</h3>
+            <p class="muted">填好右边的人设字段并保存，就能在 Project IP 流程里直接选用。</p>
+          </div>
+        </aside>
+
+        <!-- 档案表单 -->
+        <div class="pi-profile-form-col">
+          <div class="pi-profile-form-head">
+            <h4 id="ip-profile-form-title">新建 IP 档案</h4>
+            <span class="pill pill-muted" id="ip-profile-current-id">未保存</span>
+          </div>
+
+          <div class="pi-form-grid">
+            <div class="form-group">
+              <label for="ip-profile-display-name">IP 名称（display_name）</label>
+              <input id="ip-profile-display-name" class="pi-input" type="text" placeholder="例如：老周聊开源" maxlength="40" />
+              <div class="pi-field-error" id="ip-profile-display-name-error"></div>
+            </div>
+            <div class="form-group">
+              <label for="ip-profile-handle">账号名（handle）</label>
+              <input id="ip-profile-handle" class="pi-input" type="text" placeholder="例如：@laozhou_oss" maxlength="40" />
+              <div class="pi-field-error" id="ip-profile-handle-error"></div>
+            </div>
+            <div class="form-group pi-form-span-2">
+              <label for="ip-profile-tagline">一句话定位（tagline）</label>
+              <input id="ip-profile-tagline" class="pi-input" type="text" placeholder="例如：用 30 秒讲清一个开源项目值不值得用" maxlength="80" />
+              <div class="pi-field-error" id="ip-profile-tagline-error"></div>
+            </div>
+            <div class="form-group pi-form-span-2">
+              <label for="ip-profile-catchphrase">口头禅（catchphrase）</label>
+              <input id="ip-profile-catchphrase" class="pi-input" type="text" placeholder="例如：这个项目，我先替你们用过一遍了" maxlength="80" />
+              <div class="pi-field-error" id="ip-profile-catchphrase-error"></div>
+            </div>
+            <div class="form-group">
+              <label for="ip-profile-cta">结尾行动号召（cta）</label>
+              <input id="ip-profile-cta" class="pi-input" type="text" placeholder="例如：仓库链接在简介，先 star 再慢慢看" maxlength="80" />
+              <div class="pi-field-error" id="ip-profile-cta-error"></div>
+            </div>
+            <div class="form-group">
+              <label for="ip-profile-accent-color">主色（accent_color）</label>
+              <div class="pi-color-row">
+                <input id="ip-profile-accent-color" class="pi-input pi-color-input" type="text" placeholder="#4FD1C5" value="#4FD1C5" maxlength="7" spellcheck="false" />
+                <input id="ip-profile-accent-color-picker" class="pi-color-picker" type="color" value="#4fd1c5" aria-label="选择主色" />
+              </div>
+              <div class="pi-field-error" id="ip-profile-accent-color-error"></div>
+            </div>
+          </div>
+
+          <div class="pi-asset-upload-row">
+            <div class="pi-avatar-block">
+              <div class="pi-avatar-preview" id="ip-profile-avatar-preview">
+                <img id="ip-profile-avatar-img" class="pi-avatar-img" alt="IP 头像预览" hidden />
+                <span class="pi-avatar-placeholder" id="ip-profile-avatar-placeholder">头像</span>
+              </div>
+              <input
+                type="file"
+                id="ip-profile-avatar-input"
+                class="pi-file-input"
+                hidden
+                accept=".png,.jpg,.jpeg,.webp"
+              />
+              <button type="button" class="btn btn-ghost btn-sm pi-upload-btn" id="ip-profile-avatar-btn">上传头像（≤5MB）</button>
+              <div class="pi-field-error" id="ip-profile-avatar-error"></div>
+            </div>
+
+            <div class="pi-voice-upload-block">
+              <label for="ip-profile-voice-sample-input">上传干声样本（用于克隆声纹）</label>
+              <input
+                type="file"
+                id="ip-profile-voice-sample-input"
+                class="pi-file-input"
+                accept=".mp3,.wav,.m4a"
+              />
+              <div class="muted-sm" id="ip-profile-voice-sample-hint">建议 15~60 秒、无背景音乐的清晰人声，支持 MP3 / WAV / M4A。</div>
+              <button type="button" class="btn btn-gold btn-sm" id="ip-profile-clone-voice">✦ 克隆声纹</button>
+              <div class="pi-field-error" id="ip-profile-voice-error"></div>
+              <div class="pi-status-line" id="ip-profile-clone-status" aria-live="polite"></div>
+            </div>
+          </div>
+
+          <div class="pi-voice-preview" id="ip-profile-voice-preview">
+            <div class="pi-voice-preview-head">
+              <h4>声纹试听</h4>
+              <button type="button" class="btn btn-ghost btn-sm" id="ip-profile-preview-voice">▶ 试听当前声纹</button>
+            </div>
+            <audio id="ip-profile-preview-audio" controls preload="none"></audio>
+            <div class="muted-sm" id="ip-profile-voice-state">尚未克隆声纹</div>
+          </div>
+
+          <div class="pi-form-actions pi-profile-form-actions">
+            <button type="button" class="btn btn-gold" id="ip-profile-save">保存档案</button>
+            <button type="button" class="btn btn-ghost" id="ip-profile-reset">清空表单</button>
+            <button type="button" class="btn btn-danger-ghost" id="ip-profile-delete" hidden>删除此档案</button>
+            <span class="muted-sm" id="ip-profile-save-hint"></span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <script src="/static/app.js?v=4"></script>
 </body>
