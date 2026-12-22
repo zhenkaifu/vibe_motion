@@ -1721,6 +1721,7 @@ function bindEvents() {
   bindProjectIpStepOne();
   bindProjectIpStepTwo();
   bindProjectIpStepThree();
+  bindIpProfileModal();
 }
 
 // ── Project IP：步骤 2 分镜卡片渲染 / 编辑 / 单幕重生成（T13b）──────────────
@@ -2863,3 +2864,496 @@ async function boot() {
 }
 
 boot();
+
+// ── IP 档案弹窗：列表 / 表单 CRUD / 422 字段级错误（T13d1a）───────────────────
+//
+// 边界：本段只做「人设字段 CRUD + 列表渲染 + 422 fields 中文红字」。
+// 头像上传（POST /api/ip-profiles/{id}/avatar）见 T13d1b，
+// 声纹克隆与试听（clone-voice / preview-voice）见 T13d2a / T13d2b。
+//
+// DOM 约定：弹窗与字段节点在 index.html 已预置，但这里仍按「存在性优先、
+// 缺失惰性创建」处理，避免节点被裁剪/改名后脚本直接抛错。
+
+/** 弹窗状态：currentId 为空串表示「新建」，非空表示「编辑既有档案」。 */
+const ipProfileState = {
+  profiles: [],
+  currentId: '',
+  loading: false,
+  saving: false,
+};
+
+/** 表单字段 → 输入框 id（顺序即渲染/校验顺序）。 */
+const IP_PROFILE_FIELD_INPUTS = [
+  ['display_name', 'ip-profile-display-name'],
+  ['handle', 'ip-profile-handle'],
+  ['tagline', 'ip-profile-tagline'],
+  ['catchphrase', 'ip-profile-catchphrase'],
+  ['cta', 'ip-profile-cta'],
+  ['accent_color', 'ip-profile-accent-color'],
+];
+
+/** 表单字段 → 错误提示节点 id（对应 index.html 里 .pi-field-error 容器）。 */
+const IP_PROFILE_FIELD_ERRORS = [
+  ['display_name', 'ip-profile-display-name-error'],
+  ['handle', 'ip-profile-handle-error'],
+  ['tagline', 'ip-profile-tagline-error'],
+  ['catchphrase', 'ip-profile-catchphrase-error'],
+  ['cta', 'ip-profile-cta-error'],
+  ['accent_color', 'ip-profile-accent-color-error'],
+];
+
+/** 字段错误容器 id → 输入框 id（惰性创建错误节点时用来找落点）。 */
+const IP_PROFILE_ERROR_INPUT_IDS = {
+  'ip-profile-display-name-error': 'ip-profile-display-name',
+  'ip-profile-handle-error': 'ip-profile-handle',
+  'ip-profile-tagline-error': 'ip-profile-tagline',
+  'ip-profile-catchphrase-error': 'ip-profile-catchphrase',
+  'ip-profile-cta-error': 'ip-profile-cta',
+  'ip-profile-accent-color-error': 'ip-profile-accent-color',
+};
+
+/** 默认主色（与 pipeline/ip_profile.DEFAULT_ACCENT_COLOR 对齐）。 */
+const IP_PROFILE_DEFAULT_ACCENT = '#4ECDC4';
+
+/** 取字段错误容器 id（用于 422 fields 逐字段映射）。 */
+function ipFieldErrorId(field) {
+  const hit = IP_PROFILE_FIELD_ERRORS.find(([key]) => key === field);
+  return hit ? hit[1] : null;
+}
+
+/**
+ * 惰性补齐弹窗必需 DOM（仅在节点缺失时创建）。
+ * 已有节点（index.html 预置）一律原样复用，绝不重建覆盖。
+ */
+function ipEnsureProfileModal() {
+  const modal = document.getElementById('ip-profile-modal');
+  if (!modal) return null;
+  const body = modal.querySelector('.pi-modal-body') || modal;
+
+  // 列表容器
+  if (!document.getElementById('ip-profile-list')) {
+    const list = document.createElement('div');
+    list.className = 'pi-profile-list';
+    list.id = 'ip-profile-list';
+    body.appendChild(list);
+  }
+  // 「新建档案」按钮
+  if (!document.getElementById('ip-profile-new')) {
+    const host = modal.querySelector('.pi-profile-list-col .panel-title-row') || modal.querySelector('.pi-modal-head') || modal;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-ghost btn-sm';
+    btn.id = 'ip-profile-new';
+    btn.textContent = '＋ 新建档案';
+    host.appendChild(btn);
+  }
+  // 字段级错误容器
+  IP_PROFILE_FIELD_ERRORS.forEach(([, errId]) => {
+    if (document.getElementById(errId)) return;
+    const input = document.getElementById(IP_PROFILE_ERROR_INPUT_IDS[errId] || '');
+    const host = (input && input.parentElement) || modal;
+    const box = document.createElement('div');
+    box.className = 'pi-field-error';
+    box.id = errId;
+    host.appendChild(box);
+  });
+  // 提交 / 重置 / 删除按钮
+  const actionHost = modal.querySelector('.pi-profile-form-actions') || body;
+  if (!document.getElementById('ip-profile-save')) {
+    const save = document.createElement('button');
+    save.type = 'button';
+    save.className = 'btn btn-gold';
+    save.id = 'ip-profile-save';
+    save.textContent = '保存档案';
+    actionHost.appendChild(save);
+  }
+  if (!document.getElementById('ip-profile-reset')) {
+    const reset = document.createElement('button');
+    reset.type = 'button';
+    reset.className = 'btn btn-ghost';
+    reset.id = 'ip-profile-reset';
+    reset.textContent = '清空表单';
+    actionHost.appendChild(reset);
+  }
+  if (!document.getElementById('ip-profile-delete')) {
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'btn btn-danger-ghost';
+    del.id = 'ip-profile-delete';
+    del.textContent = '删除此档案';
+    del.hidden = true;
+    actionHost.appendChild(del);
+  }
+  return modal;
+}
+
+/** 清空所有字段级错误提示（提交前 / 切换档案时调用）。 */
+function ipClearProfileErrors() {
+  IP_PROFILE_FIELD_ERRORS.forEach(([, errId]) => {
+    const box = document.getElementById(errId);
+    if (box) box.textContent = '';
+  });
+  ['ip-profile-save-hint', 'ip-profile-avatar-error', 'ip-profile-voice-error'].forEach((id) => {
+    const box = document.getElementById(id);
+    if (box) box.textContent = '';
+  });
+}
+
+/**
+ * 渲染 422 VALIDATION_FAILED 的字段级中文红字。
+ * * ``fields`` 为 ``{字段名: 中文文案}``，逐字段写入对应 .pi-field-error 容器；
+ * * 无法映射到具体输入框的字段（如 avatar_file / voice_id / id）累加到 save-hint，
+ *   保证任何错误都不会被静默吞掉。
+ * @returns {number} 已渲染的字段数量。
+ */
+function ipRenderProfileFieldErrors(fields, fallbackMessage = '') {
+  ipClearProfileErrors();
+  const orphans = [];
+  const entries = fields && typeof fields === 'object' ? Object.entries(fields) : [];
+  entries.forEach(([field, message]) => {
+    const text = piText(message).trim();
+    if (!text) return;
+    const errId = ipFieldErrorId(field);
+    const box = errId ? document.getElementById(errId) : null;
+    if (box) {
+      box.textContent = text;
+      // 无障碍：把错误节点与输入框关联（不改变既有 DOM 结构）
+      const inputId = IP_PROFILE_ERROR_INPUT_IDS[errId];
+      if (inputId) box.setAttribute('data-for', inputId);
+    } else {
+      orphans.push(text);
+    }
+  });
+  const hint = document.getElementById('ip-profile-save-hint');
+  if (hint) {
+    if (orphans.length) hint.textContent = orphans.join('；');
+    else if (!entries.length && fallbackMessage) hint.textContent = fallbackMessage;
+  }
+  return entries.length;
+}
+
+/** 把档案字段写入输入框（空值即清空，颜色缺失回落默认色）。 */
+function ipFillProfileForm(profile) {
+  const source = profile && typeof profile === 'object' ? profile : {};
+  IP_PROFILE_FIELD_INPUTS.forEach(([field, inputId]) => {
+    const input = document.getElementById(inputId);
+    if (!input) return;
+    if (field === 'accent_color') {
+      input.value = piText(source.accent_color) || IP_PROFILE_DEFAULT_ACCENT;
+    } else {
+      input.value = piText(source[field]);
+    }
+  });
+  const picker = document.getElementById('ip-profile-accent-color-picker');
+  const textInput = document.getElementById('ip-profile-accent-color');
+  if (picker && textInput) picker.value = piText(textInput.value).toLowerCase();
+}
+
+/** 从表单读出档案载荷（字段名与 pipeline/ip_profile.py 的 JSON 键一一对应）。 */
+function ipCollectProfileForm() {
+  const payload = {};
+  IP_PROFILE_FIELD_INPUTS.forEach(([field, inputId]) => {
+    const input = document.getElementById(inputId);
+    payload[field] = input ? piText(input.value).trim() : '';
+  });
+  if (!payload.accent_color) payload.accent_color = IP_PROFILE_DEFAULT_ACCENT;
+  return payload;
+}
+
+/** 更新「当前编辑对象」标识：标题 / id 胶囊 / 删除按钮显隐。 */
+function ipSyncProfileFormMeta() {
+  const id = ipProfileState.currentId;
+  const title = document.getElementById('ip-profile-form-title');
+  if (title) title.textContent = id ? '编辑 IP 档案' : '新建 IP 档案';
+  const pill = document.getElementById('ip-profile-current-id');
+  if (pill) pill.textContent = id || '未保存';
+  const del = document.getElementById('ip-profile-delete');
+  if (del) del.hidden = !id;
+}
+
+/** 清空表单 → 进入「新建」态（同时清掉残留错误提示）。 */
+function ipResetProfileForm() {
+  ipProfileState.currentId = '';
+  ipFillProfileForm({});
+  ipClearProfileErrors();
+  ipSyncProfileFormMeta();
+  ipRenderProfileList();
+  const hint = document.getElementById('ip-profile-save-hint');
+  if (hint) hint.textContent = '填写人设字段后点击「保存档案」';
+}
+
+/** 把既有档案载入表单 → 进入「编辑」态。 */
+function ipLoadProfileIntoForm(profile) {
+  if (!profile || typeof profile !== 'object') return;
+  ipProfileState.currentId = piText(profile.id);
+  ipFillProfileForm(profile);
+  ipClearProfileErrors();
+  ipSyncProfileFormMeta();
+  ipRenderProfileList();
+  const hint = document.getElementById('ip-profile-save-hint');
+  if (hint) {
+    hint.textContent = profile.voice_id ? '已载入档案（已有声纹）' : '已载入档案（尚未克隆声纹）';
+  }
+}
+
+/** 渲染档案列表：条目点击载入表单编辑，空列表显示 #ip-profile-empty。 */
+function ipRenderProfileList() {
+  const list = document.getElementById('ip-profile-list');
+  const empty = document.getElementById('ip-profile-empty');
+  if (!list) return;
+  const profiles = Array.isArray(ipProfileState.profiles) ? ipProfileState.profiles : [];
+  list.innerHTML = '';
+  if (empty) empty.hidden = profiles.length > 0;
+  profiles.forEach((profile) => {
+    const id = piText(profile.id);
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.className = 'pi-profile-item';
+    item.dataset.profileId = id;
+    if (id && id === ipProfileState.currentId) item.classList.add('active');
+
+    const name = document.createElement('span');
+    name.className = 'pi-profile-item-name';
+    name.textContent = piText(profile.display_name) || piText(profile.displayName) || id || '（未命名档案）';
+    const meta = document.createElement('span');
+    meta.className = 'pi-profile-item-meta';
+    const handle = piText(profile.handle);
+    const voice = profile.voice_id ? '已有声纹' : '未克隆声纹';
+    meta.textContent = handle ? `${handle} · ${voice}` : voice;
+
+    item.appendChild(name);
+    item.appendChild(meta);
+    item.addEventListener('click', () => ipLoadProfileIntoForm(profile));
+    list.appendChild(item);
+  });
+}
+
+/**
+ * GET /api/ip-profiles → 刷新弹窗列表。
+ * 失败时明确 toast 报错（不静默降级成空列表）。
+ */
+async function ipRefreshProfileList(options = {}) {
+  const { silent = false } = options;
+  if (ipProfileState.loading) return;
+  ipProfileState.loading = true;
+  try {
+    const data = await api('/api/ip-profiles');
+    const profiles = Array.isArray(data.profiles) ? data.profiles : [];
+    ipProfileState.profiles = profiles;
+    piState.profiles = profiles;
+    // 当前编辑对象若已被外部删除，回落到「新建」态，避免表单指向幽灵档案。
+    if (ipProfileState.currentId && !profiles.some((p) => piText(p.id) === ipProfileState.currentId)) {
+      ipProfileState.currentId = '';
+      ipSyncProfileFormMeta();
+    }
+    ipRenderProfileList();
+  } catch (err) {
+    if (!silent) showToast(`IP 档案列表加载失败：${err.message}`, 'error');
+  } finally {
+    ipProfileState.loading = false;
+  }
+}
+
+/** 打开弹窗（移除 hidden）并刷新列表。 */
+async function ipOpenProfileModal() {
+  const modal = ipEnsureProfileModal();
+  if (!modal) {
+    showToast('页面缺少 IP 档案弹窗容器（#ip-profile-modal），请刷新页面重试', 'error');
+    return;
+  }
+  modal.hidden = false;
+  ipSyncProfileFormMeta();
+  await ipRefreshProfileList();
+}
+
+/** 关闭弹窗（加回 hidden）。 */
+function ipCloseProfileModal() {
+  const modal = document.getElementById('ip-profile-modal');
+  if (modal) modal.hidden = true;
+}
+
+/**
+ * 保存档案：无 id → POST /api/ip-profiles；有 id → PUT /api/ip-profiles/{id}。
+ * 422 VALIDATION_FAILED 时按 response.fields 逐字段渲染中文红字；
+ * 成功刷新列表 + toast 提示（创建后切到「编辑」态，方便接着传头像/声纹）。
+ */
+async function ipSubmitProfile() {
+  if (ipProfileState.saving) return;
+  const saveBtn = document.getElementById('ip-profile-save');
+  const hint = document.getElementById('ip-profile-save-hint');
+  if (saveBtn) saveBtn.disabled = true;
+  ipProfileState.saving = true;
+  // 提交前清掉上一轮的错误提示，避免旧红字与本次结果混淆。
+  ipClearProfileErrors();
+  const editingId = ipProfileState.currentId;
+  const payload = ipCollectProfileForm();
+  const url = editingId ? `/api/ip-profiles/${encodeURIComponent(editingId)}` : '/api/ip-profiles';
+  const method = editingId ? 'PUT' : 'POST';
+  try {
+    // 这里刻意不走 api()：需要拿到 422 响应体里的 fields 做字段级错误渲染。
+    const res = await fetch(url, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    let data = {};
+    try {
+      data = await res.json();
+    } catch (err) {
+      data = {};
+    }
+    if (!res.ok) {
+      const code = piText(data.error) || `REQUEST_FAILED(${res.status})`;
+      const message = piText(data.message) || `保存失败（HTTP ${res.status}）`;
+      if (res.status === 422 && data.fields && typeof data.fields === 'object') {
+        const count = ipRenderProfileFieldErrors(data.fields, message);
+        showToast(count ? `保存失败：有 ${count} 个字段需要修正` : `保存失败：${message}`, 'error');
+        return;
+      }
+      if (hint) hint.textContent = `${code}：${message}`;
+      showToast(`保存失败：${message}`, 'error');
+      return;
+    }
+    const saved = data.profile && typeof data.profile === 'object' ? data.profile : null;
+    if (saved) {
+      ipProfileState.currentId = piText(saved.id) || ipProfileState.currentId;
+      ipFillProfileForm(saved);
+      ipSyncProfileFormMeta();
+    }
+    await ipRefreshProfileList();
+    await piLoadProfiles();
+    if (hint) hint.textContent = editingId ? '档案已更新' : '档案已创建';
+    showToast(editingId ? 'IP 档案已更新' : 'IP 档案已创建', 'success');
+  } catch (err) {
+    // 网络层失败（断网 / 服务未起）也要明确报错，不静默假成功。
+    if (hint) hint.textContent = `网络异常：${err.message}`;
+    showToast(`保存失败：${err.message}`, 'error');
+  } finally {
+    ipProfileState.saving = false;
+    if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
+/** 删除当前档案：confirm 确认 → DELETE /api/ip-profiles/{id} → 刷新列表。 */
+async function ipDeleteProfile() {
+  const id = ipProfileState.currentId;
+  if (!id) {
+    showToast('当前没有选中任何 IP 档案，无法删除', 'error');
+    return;
+  }
+  const current = (ipProfileState.profiles || []).find((p) => piText(p.id) === id);
+  const label = piText(current && current.display_name) || id;
+  const ok = window.confirm(`确认删除 IP 档案「${label}」？删除后头像与声纹素材会一并移除，且不可恢复。`);
+  if (!ok) return;
+  const delBtn = document.getElementById('ip-profile-delete');
+  if (delBtn) delBtn.disabled = true;
+  try {
+    const res = await fetch(`/api/ip-profiles/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (!res.ok) {
+      let data = {};
+      try {
+        data = await res.json();
+      } catch (err) {
+        data = {};
+      }
+      const message = piText(data.message) || `删除失败（HTTP ${res.status}）`;
+      showToast(`删除失败：${message}`, 'error');
+      return;
+    }
+    ipProfileState.currentId = '';
+    ipFillProfileForm({});
+    ipSyncProfileFormMeta();
+    await ipRefreshProfileList();
+    await piLoadProfiles();
+    showToast(`IP 档案「${label}」已删除`, 'success');
+  } catch (err) {
+    showToast(`删除失败：${err.message}`, 'error');
+  } finally {
+    if (delBtn) delBtn.disabled = false;
+  }
+}
+
+/** 主色文本输入框 ↔ 取色器双向同步（均为既有 DOM，缺失时自动跳过）。 */
+function ipBindAccentColorSync() {
+  const textInput = document.getElementById('ip-profile-accent-color');
+  const picker = document.getElementById('ip-profile-accent-color-picker');
+  if (!textInput || !picker) return;
+  textInput.addEventListener('input', () => {
+    const value = piText(textInput.value).trim();
+    if (/^#[0-9A-Fa-f]{6}$/.test(value)) picker.value = value.toLowerCase();
+  });
+  picker.addEventListener('input', () => {
+    textInput.value = piText(picker.value).toUpperCase();
+  });
+}
+
+/** 绑定 IP 档案弹窗事件（打开 / 关闭 / 新建 / 保存 / 重置 / 删除）。 */
+function bindIpProfileModal() {
+  // 幂等：boot() 与文件末尾兜底都会调一次，避免同一按钮绑两组监听。
+  if (bindIpProfileModal._bound) return;
+  bindIpProfileModal._bound = true;
+  ipEnsureProfileModal();
+
+  const openBtn = document.getElementById('btn-ip-profiles');
+  openBtn?.addEventListener('click', (event) => {
+    event.preventDefault();
+    ipOpenProfileModal();
+  });
+
+  const closeBtn = document.getElementById('ip-profile-modal-close');
+  closeBtn?.addEventListener('click', (event) => {
+    event.preventDefault();
+    ipCloseProfileModal();
+  });
+
+  // 点击遮罩（仅当落点就是遮罩本身）或按 Esc 关闭弹窗。
+  const modal = document.getElementById('ip-profile-modal');
+  modal?.addEventListener('click', (event) => {
+    if (event.target === modal) ipCloseProfileModal();
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape') return;
+    const host = document.getElementById('ip-profile-modal');
+    if (host && !host.hidden) ipCloseProfileModal();
+  });
+
+  const newBtn = document.getElementById('ip-profile-new');
+  newBtn?.addEventListener('click', (event) => {
+    event.preventDefault();
+    ipResetProfileForm();
+  });
+
+  const saveBtn = document.getElementById('ip-profile-save');
+  saveBtn?.addEventListener('click', (event) => {
+    event.preventDefault();
+    ipSubmitProfile();
+  });
+
+  const resetBtn = document.getElementById('ip-profile-reset');
+  resetBtn?.addEventListener('click', (event) => {
+    event.preventDefault();
+    ipResetProfileForm();
+  });
+
+  const delBtn = document.getElementById('ip-profile-delete');
+  delBtn?.addEventListener('click', (event) => {
+    event.preventDefault();
+    ipDeleteProfile();
+  });
+
+  // 编辑输入时立刻清掉该字段的旧红字（避免「改完还红着」的错觉）。
+  IP_PROFILE_FIELD_INPUTS.forEach(([field, inputId]) => {
+    const input = document.getElementById(inputId);
+    if (!input) return;
+    input.addEventListener('input', () => {
+      const errId = ipFieldErrorId(field);
+      const box = errId ? document.getElementById(errId) : null;
+      if (box) box.textContent = '';
+    });
+  });
+
+  ipBindAccentColorSync();
+  ipSyncProfileFormMeta();
+}
+
+bindIpProfileModal();
