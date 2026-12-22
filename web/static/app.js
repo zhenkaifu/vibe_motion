@@ -81,6 +81,13 @@ const piState = {
   voiceProvider: '',
   planLoading: false,
   currentJobId: null,
+  // T13c：步骤 3（渲染提交 / 四阶段轮询）状态。
+  // 轮询定时器刻意挂在模块级（piState）而非 DOM 上：switchStudioMode 只切
+  // 视图显隐，绝不能打断在跑的渲染轮询。
+  renderTimer: null,
+  renderSubmitting: false,
+  renderRatio: 0,
+  renderResultUrl: '',
 };
 
 // ── Utilities ────────────────────────────────────────────────────────────────
@@ -1713,6 +1720,7 @@ function bindEvents() {
   bindStudioModeSwitch();
   bindProjectIpStepOne();
   bindProjectIpStepTwo();
+  bindProjectIpStepThree();
 }
 
 // ── Project IP：步骤 2 分镜卡片渲染 / 编辑 / 单幕重生成（T13b）──────────────
@@ -2391,6 +2399,460 @@ function bindProjectIpStepTwo() {
   const regenAllBtn = document.getElementById('pi-regen-plan');
   regenAllBtn?.addEventListener('click', () => piGeneratePlan());
 }
+
+// ── Project IP：步骤 3 渲染提交 / 四阶段进度轮询 / 失败重试（T13c）──────────
+// 轮询复用既有 VibeMotion 任务轮询（GET /api/jobs/{job_id}）的同款风格：
+// setInterval + 终态 clearInterval。差别在于这里把定时器挂在 piState 上，
+// 而不是 DOM 上：switchStudioMode 只切显隐，绝不清理它。
+/** 渲染轮询间隔（2s，与后端四阶段回调节奏匹配） */
+const PI_RENDER_POLL_MS = 2000;
+/** 渲染阶段 → 进度条宽度（配音→0.1、音效→0.35、渲染→0.6、封包→0.95） */
+const PI_RENDER_STAGE_PROGRESS = {
+  配音: 0.1,
+  音效: 0.35,
+  渲染: 0.6,
+  封包: 0.95,
+  done: 1,
+  queued: 0,
+};
+/** 阶段 → 进度条上的中文文案（未知阶段回落到「渲染中：xxx」） */
+const PI_RENDER_STAGE_LABELS = {
+  queued: '排队中：等待渲染资源',
+  配音: '配音中：正在合成旁白',
+  音效: '音效中：正在铺音效轨',
+  渲染: '渲染中：Remotion 正在逐帧出图',
+  封包: '封包中：正在拼接成片 MP4',
+  done: '已完成',
+};
+/**
+ * 进度条上的四个阶段胶囊（顺序与后端四阶段回调一致）。
+ * index.html 里的 #pi-progress-stages 只预置了 analyze/script/voice/render 四个
+ * 旧胶囊，与渲染四阶段（配音/音效/渲染/封包）对不上；本任务只允许改 app.js，
+ * 因此这里按需把缺失的胶囊补进容器（幂等，重复调用不会重复插入）。
+ */
+const PI_RENDER_STAGE_STEPS = [
+  { key: '配音', label: '合成配音' },
+  { key: '音效', label: '铺设音效' },
+  { key: '渲染', label: '渲染成片' },
+  { key: '封包', label: '封包输出' },
+];
+
+/** 阶段 → 进度条宽度（0~1）；未知阶段回落到 fallback，绝不回退。 */
+function piRenderStageRatio(stage, fallback = 0) {
+  const key = piText(stage).trim();
+  const ratio = PI_RENDER_STAGE_PROGRESS[key];
+  if (typeof ratio !== 'number' || Number.isNaN(ratio)) return fallback;
+  return ratio;
+}
+
+/** 取阶段文案（未知阶段给「渲染中：xxx」而不是空串）。 */
+function piRenderStageLabel(stage) {
+  const key = piText(stage).trim();
+  return PI_RENDER_STAGE_LABELS[key] || (key ? `渲染中：${key}` : '渲染中');
+}
+
+/**
+ * 确保 #pi-progress-stages 里存在渲染四阶段的胶囊（index.html 预置的旧胶囊
+ * 与之无关，这里只补齐 data-pi-stage 标记的新胶囊，保持幂等）。
+ */
+function piRenderEnsureStageChips() {
+  const wrap = document.getElementById('pi-progress-stages');
+  if (!wrap) return null;
+  PI_RENDER_STAGE_STEPS.forEach((step) => {
+    if (wrap.querySelector(`[data-pi-stage="${step.key}"]`)) return;
+    const chip = document.createElement('span');
+    chip.className = 'pi-progress-step';
+    chip.dataset.piStage = step.key;
+    chip.textContent = step.label;
+    wrap.appendChild(chip);
+  });
+  return wrap;
+}
+
+/** 标胶囊状态：当前阶段 active，之前的阶段 done（其余清空）。 */
+function piRenderMarkStages(currentIdx) {
+  const wrap = piRenderEnsureStageChips();
+  if (!wrap) return;
+  PI_RENDER_STAGE_STEPS.forEach((step, idx) => {
+    const el = wrap.querySelector(`[data-pi-stage="${step.key}"]`);
+    if (!el) return;
+    el.classList.toggle('is-active', idx === currentIdx);
+    el.classList.toggle('is-done', currentIdx >= 0 && idx < currentIdx);
+  });
+}
+
+/**
+ * 更新 #pi-progress 的进度条与阶段文案（进度单调不回退）。
+ * @param {{stage?: string, message?: string}} info
+ */
+function piRenderUpdateProgress(info = {}) {
+  const stage = piText(info.stage).trim();
+  const fillEl = document.getElementById('pi-progress-fill');
+  const stageEl = document.getElementById('pi-progress-stage');
+  const pctEl = document.getElementById('pi-progress-pct');
+
+  // 进度只增不减：后端四阶段回调乱序 / 轮询抖动都不会让进度条回退。
+  const previous = Number(piState.renderRatio) || 0;
+  const ratio = Math.min(1, Math.max(0, piRenderStageRatio(stage, previous)));
+  const applied = Math.max(previous, ratio);
+  piState.renderRatio = applied;
+
+  const pct = Math.round(applied * 100);
+  if (fillEl) fillEl.style.width = `${pct}%`;
+  if (stageEl) stageEl.textContent = piText(info.message).trim() || piRenderStageLabel(stage);
+  if (pctEl) pctEl.textContent = `${pct}%`;
+
+  const currentIdx = PI_RENDER_STAGE_STEPS.findIndex((step) => step.key === stage);
+  piRenderMarkStages(currentIdx);
+}
+
+/** 重置进度区到「等待开始」。 */
+function piRenderResetProgress() {
+  piState.renderRatio = 0;
+  const fillEl = document.getElementById('pi-progress-fill');
+  const stageEl = document.getElementById('pi-progress-stage');
+  const pctEl = document.getElementById('pi-progress-pct');
+  if (fillEl) fillEl.style.width = '0%';
+  if (stageEl) stageEl.textContent = '等待开始';
+  if (pctEl) pctEl.textContent = '0%';
+  piRenderMarkStages(-1);
+}
+
+/** 渲染徽标（#pi-render-badge）文案与状态色。 */
+function piRenderSetBadge(text, kind = '') {
+  const badge = document.getElementById('pi-render-badge');
+  if (!badge) return;
+  badge.textContent = text;
+  badge.classList.remove('running', 'failed', 'completed');
+  if (kind) badge.classList.add(kind);
+}
+
+/** 渲染按钮的防重入开关：渲染期间（提交中 / 轮询中）禁用重复提交。 */
+function piRenderSetBusy(busy) {
+  const btn = document.getElementById('pi-start-render');
+  if (!btn) return;
+  const locked = Boolean(busy) || Boolean(piState.renderSubmitting);
+  btn.disabled = locked;
+  btn.setAttribute('aria-busy', locked ? 'true' : 'false');
+}
+
+/** 隐藏渲染结果区（每次重新提交前先收起上一轮结果）。 */
+function piRenderHideResult() {
+  const box = document.getElementById('pi-result');
+  if (box) box.hidden = true;
+  const video = document.getElementById('pi-video');
+  if (video) {
+    video.removeAttribute('src');
+    if (typeof video.load === 'function') video.load();
+  }
+  const dl = document.getElementById('pi-download');
+  if (dl) dl.removeAttribute('href');
+  piState.renderResultUrl = '';
+}
+
+/**
+ * 惰性创建失败诊断区（stage / message / 折叠 log_tail / 「重试」按钮）。
+ * index.html 未预置这套节点，且本任务不允许改 index.html，所以在 app.js 里
+ * 按需把它插到 #pi-progress 之后（幂等）。返回 { box, stageEl, msgEl, logWrap, logEl, retry }。
+ */
+function piRenderEnsureFailureBox() {
+  let box = document.getElementById('pi-render-failure');
+  if (!box) {
+    const anchor = document.getElementById('pi-progress');
+    const parent = anchor?.parentElement || document.getElementById('pi-step-render');
+    if (!parent) return null;
+
+    box = document.createElement('div');
+    box.id = 'pi-render-failure';
+    box.className = 'pi-render-failure';
+    box.hidden = true;
+    box.setAttribute('role', 'alert');
+
+    const stageEl = document.createElement('div');
+    stageEl.id = 'pi-render-failure-stage';
+    stageEl.className = 'pi-render-failure-stage';
+    box.appendChild(stageEl);
+
+    const msgEl = document.createElement('div');
+    msgEl.id = 'pi-render-failure-message';
+    msgEl.className = 'pi-render-failure-message';
+    box.appendChild(msgEl);
+
+    const logWrap = document.createElement('details');
+    logWrap.id = 'pi-render-log-wrap';
+    logWrap.className = 'log-drawer pi-render-log-wrap';
+    logWrap.hidden = true;
+    const summary = document.createElement('summary');
+    summary.textContent = '查看日志尾部（log_tail）';
+    logWrap.appendChild(summary);
+    const logEl = document.createElement('pre');
+    logEl.id = 'pi-render-failure-log';
+    logEl.className = 'pi-render-failure-log';
+    logWrap.appendChild(logEl);
+    box.appendChild(logWrap);
+
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.id = 'pi-render-retry';
+    retry.className = 'btn btn-gold btn-sm pi-render-retry';
+    retry.textContent = '↻ 重试渲染';
+    box.appendChild(retry);
+
+    if (anchor && anchor.parentElement === parent) {
+      anchor.insertAdjacentElement('afterend', box);
+    } else {
+      parent.appendChild(box);
+    }
+  }
+
+  return {
+    box,
+    stageEl: document.getElementById('pi-render-failure-stage'),
+    msgEl: document.getElementById('pi-render-failure-message'),
+    logWrap: document.getElementById('pi-render-log-wrap'),
+    logEl: document.getElementById('pi-render-failure-log'),
+    retry: document.getElementById('pi-render-retry'),
+  };
+}
+
+/** 隐藏失败诊断区（成功 / 重新提交时收起）。 */
+function piRenderHideFailure() {
+  const box = document.getElementById('pi-render-failure');
+  if (!box) return;
+  box.hidden = true;
+  const stageEl = document.getElementById('pi-render-failure-stage');
+  if (stageEl) stageEl.textContent = '';
+  const msgEl = document.getElementById('pi-render-failure-message');
+  if (msgEl) msgEl.textContent = '';
+  const logEl = document.getElementById('pi-render-failure-log');
+  if (logEl) logEl.textContent = '';
+  const logWrap = document.getElementById('pi-render-log-wrap');
+  if (logWrap) logWrap.hidden = true;
+  const retry = document.getElementById('pi-render-retry');
+  if (retry) retry.disabled = false;
+}
+
+/** 停止轮询定时器（重复提交 / 终态 / 卸载前统一走这里）。 */
+function piRenderClearTimer() {
+  if (piState.renderTimer) {
+    clearInterval(piState.renderTimer);
+    piState.renderTimer = null;
+  }
+}
+
+/**
+ * 展示失败诊断：stage + message + log_tail（折叠区）+「重试」按钮。
+ * 不自动重试：重试只由用户点击 #pi-render-retry 触发。
+ */
+function piRenderShowFailure(job) {
+  const error = job && typeof job.error === 'object' && job.error ? job.error : {};
+  const stage = piText(error.stage).trim() || piText(job?.failedStage).trim() || '渲染';
+  const message = piText(error.message).trim() || piText(job?.message).trim() || '渲染失败，请查看日志';
+  // 服务端同时给 log_tail 与 logTail 两种驼峰，任一存在即用。
+  const logTail = piText(error.log_tail).trim() || piText(error.logTail).trim();
+
+  const refs = piRenderEnsureFailureBox();
+  if (!refs || !refs.box) return;
+  refs.box.hidden = false;
+  if (refs.stageEl) refs.stageEl.textContent = `失败阶段：${stage}`;
+  if (refs.msgEl) refs.msgEl.textContent = message;
+  if (refs.logEl) refs.logEl.textContent = logTail;
+  if (refs.logWrap) refs.logWrap.hidden = !logTail;
+  if (refs.retry) refs.retry.disabled = false;
+
+  piRenderSetBadge('渲染失败', 'failed');
+  piRenderUpdateProgress({ stage, message: `失败（${stage}）：${message}` });
+  showToast(`渲染失败（${stage}）：${message}`, 'error');
+}
+
+/**
+ * 展示成功结果：mp4 直接可播放 + 可下载。
+ * mp4_url 为空（后端跳过渲染的成功分支）时不给播放器，只提示文案。
+ */
+function piRenderShowResult(job) {
+  const result = job && typeof job.result === 'object' && job.result ? job.result : {};
+  const mp4Url = piText(result.mp4_url).trim() || piText(result.mp4Url).trim() || piText(result.mp4).trim();
+
+  piRenderSetBadge('渲染完成', 'completed');
+  piRenderUpdateProgress({ stage: 'done', message: '成片已生成，可直接播放或下载！' });
+
+  const box = document.getElementById('pi-result');
+  if (!box) return;
+  box.hidden = false;
+
+  const video = document.getElementById('pi-video');
+  const down = document.getElementById('pi-download');
+  const meta = document.getElementById('pi-result-meta');
+
+  if (mp4Url) {
+    piState.renderResultUrl = mp4Url;
+    if (video) {
+      if (video.dataset.src !== mp4Url) {
+        video.src = mp4Url;
+        video.dataset.src = mp4Url;
+      }
+      video.hidden = false;
+    }
+    if (down) {
+      down.href = mp4Url;
+      down.download = mp4Url.split('/').pop() || 'project.mp4';
+      down.classList.remove('hidden');
+    }
+    if (meta) meta.textContent = piText(job?.message).trim() || '成片已生成，可直接播放或下载！';
+    showToast('渲染完成：成片已生成', 'success');
+    return;
+  }
+
+  // 无 mp4：不渲染假播放器，明确告诉用户本轮只产出音频与分镜。
+  piState.renderResultUrl = '';
+  if (video) video.hidden = true;
+  if (down) {
+    down.removeAttribute('href');
+    down.classList.add('hidden');
+  }
+  if (meta) meta.textContent = piText(job?.message).trim() || '音频与分镜已生成（本次跳过渲染）';
+}
+
+/**
+ * 渲染任务轮询：2s 一次的 GET /api/jobs/{job_id}（与 startPollingJob 同款风格）。
+ * 终态（completed / failed）停止轮询并恢复提交按钮。
+ */
+function piRenderStartPolling(jobId) {
+  piRenderClearTimer();
+  piState.currentJobId = jobId;
+  piRenderSetBusy(true);
+
+  const poll = async () => {
+    try {
+      const data = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
+      const job = data.job || {};
+      const status = piText(job.status).trim();
+
+      if (status === 'failed') {
+        piRenderClearTimer();
+        piState.renderSubmitting = false;
+        piRenderSetBusy(false);
+        piRenderShowFailure(job);
+        return;
+      }
+
+      if (status === 'completed' || status === 'done') {
+        piRenderClearTimer();
+        piState.renderSubmitting = false;
+        piRenderSetBusy(false);
+        piRenderShowResult(job);
+        return;
+      }
+
+      // running / queued：刷新阶段文案与进度条（按钮保持禁用）。
+      piRenderUpdateProgress({
+        stage: job.stage || 'queued',
+        message: piText(job.message).trim() || undefined,
+      });
+    } catch (err) {
+      // 网络抖动只是暂时现象：不清进度、不放弃轮询；但 404 说明任务已失效，
+      // 必须停下以免前端永远转圈，并给出可执行提示。
+      if (err && err.status === 404) {
+        piRenderClearTimer();
+        piState.renderSubmitting = false;
+        piRenderSetBusy(false);
+        piRenderShowFailure({
+          error: {
+            stage: '轮询',
+            message: `任务 ${jobId} 不存在或已被清理：请重新点击「渲染成片」提交`,
+            log_tail: '',
+          },
+        });
+      }
+    }
+  };
+
+  poll();
+  piState.renderTimer = setInterval(poll, PI_RENDER_POLL_MS);
+}
+
+/**
+ * 步骤 3 主入口：POST /api/projects/render 提交渲染任务。
+ * 先校验 plan 存在（否则 toast + 不提交），提交成功后启动四阶段轮询。
+ */
+async function piRenderSubmit() {
+  // 防重入：提交中 / 轮询中一律不接受重复点击。
+  if (piState.renderSubmitting || piState.renderTimer) return;
+
+  const plan = piState.plan;
+  if (!plan || !Array.isArray(plan.scenes) || !plan.scenes.length) {
+    showToast('请先在步骤 2 生成分镜方案，再提交渲染', 'error');
+    piRenderSetBadge('待渲染');
+    return;
+  }
+
+  const bgmToggle = document.getElementById('pi-bgm-toggle');
+  const profileId = piSelectedProfileId();
+  const options = { bgm: bgmToggle ? Boolean(bgmToggle.checked) : true };
+
+  // 先清掉上一轮定时器 / 结果 / 失败区，再置 busy（避免按钮闪现可点）。
+  piRenderClearTimer();
+  piRenderHideResult();
+  piRenderHideFailure();
+  piRenderResetProgress();
+  piState.renderSubmitting = true;
+  piRenderSetBusy(true);
+  piRenderSetBadge('渲染中', 'running');
+  piRenderUpdateProgress({ stage: 'queued', message: '任务已提交，准备启动项目渲染…' });
+
+  try {
+    const payload = { plan, options };
+    if (profileId) payload.ip_profile_id = profileId;
+    const data = await api('/api/projects/render', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const jobId = piText(data.job_id).trim() || piText(data.job?.id).trim();
+    if (!jobId) {
+      throw new Error('渲染任务未返回 job_id，请在服务端日志中确认任务是否创建成功');
+    }
+    piState.currentJobId = jobId;
+    piRenderStartPolling(jobId);
+  } catch (err) {
+    // 服务端错误（plan 校验失败 / API Key 缺失 / 仓库路径无效）一律显式暴露，
+    // 不静默降级成「假成功」。
+    piState.renderSubmitting = false;
+    piRenderSetBusy(false);
+    piRenderSetBadge('渲染失败', 'failed');
+    piRenderShowFailure({
+      error: {
+        stage: '提交渲染',
+        message: piText(err?.message).trim() || '渲染任务提交失败',
+        log_tail: '',
+      },
+    });
+  }
+}
+
+/** 点击「重试」：重新 POST render 提交（不自动重试，只由用户点击触发）。 */
+function piRenderRetry() {
+  if (piState.renderSubmitting || piState.renderTimer) return undefined;
+  return piRenderSubmit();
+}
+
+/** 绑定步骤 3 的交互：#pi-start-render 提交 + 「重试」按钮重试。 */
+function bindProjectIpStepThree() {
+  const startBtn = document.getElementById('pi-start-render');
+  startBtn?.addEventListener('click', () => piRenderSubmit());
+  // 失败诊断区惰性创建后才有 #pi-render-retry，这里用事件委托兜住两种时机。
+  const step = document.getElementById('pi-step-render');
+  step?.addEventListener('click', (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    if (!target.closest('#pi-render-retry')) return;
+    event.preventDefault();
+    piRenderRetry();
+  });
+  // 卸载 / 关页前清掉轮询定时器，避免页面销毁后仍在发请求。
+  window.addEventListener('beforeunload', () => piRenderClearTimer());
+}
+
 
 
 // ── Boot ─────────────────────────────────────────────────────────────────────
