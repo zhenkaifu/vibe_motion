@@ -21,6 +21,12 @@ if str(ROOT / "pipeline") not in sys.path:
     sys.path.insert(0, str(ROOT / "pipeline"))
 
 from generate import REMOTION_DIR, load_env  # noqa: E402
+import ip_profile as ip_profile_store  # noqa: E402
+from ip_profile import (  # noqa: E402
+    AssetNotFound,
+    ProfileNotFound,
+    ProfileValidationError,
+)
 from music_library import ensure_preset_bgms, get_bgm, list_bgms, save_uploaded_bgm, separate_existing_bgm  # noqa: E402
 from skill_library import (  # noqa: E402
     delete_skill,
@@ -206,6 +212,22 @@ async def handle_list_themes(_request: web.Request) -> web.Response:
     return web.json_response({"items": list_visual_themes()})
 
 
+#: 云端声纹克隆 Provider 与对应环境变量（health 只回 bool，绝不回传明文 Key）
+VOICE_PROVIDER_ENV_KEYS: dict[str, str] = {
+    "fish_audio": "FISH_AUDIO_API_KEY",
+    "minimax": "MINIMAX_API_KEY",
+    "elevenlabs": "ELEVENLABS_API_KEY",
+}
+
+
+def _voice_provider_status() -> dict[str, dict[str, Any]]:
+    """返回各云端声纹 Provider 的配置状态（仅 ``configured`` 布尔值）。"""
+    return {
+        name: {"configured": bool((os.environ.get(env_key) or "").strip())}
+        for name, env_key in VOICE_PROVIDER_ENV_KEYS.items()
+    }
+
+
 async def handle_health(_request: web.Request) -> web.Response:
     load_env(ROOT / ".env")
     return web.json_response({
@@ -218,6 +240,185 @@ async def handle_health(_request: web.Request) -> web.Response:
         "templateCount": len(list_templates()),
         "bgmCount": len(list_bgms()),
         "skillCount": len(list_skills()),
+        "voice_providers": _voice_provider_status(),
+    })
+
+
+# ── IP 档案（个人 IP Profile）────────────────────────────────────────────────
+
+#: 头像上传单文件上限 5MB
+AVATAR_MAX_BYTES = 5 * 1024 * 1024
+#: 头像扩展名白名单（仅 PNG / JPG / JPEG / WebP）
+AVATAR_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+#: 头像魔数 → 归属扩展名（用于拒绝 exe 改名等伪装文件）
+_AVATAR_MAGIC_SIGNATURES: tuple[tuple[bytes, str], ...] = (
+    (b"\x89PNG\r\n\x1a\n", "png"),
+    (b"\xff\xd8\xff", "jpg"),
+)
+
+
+def _error(code: str, message: str, status: int, fields: dict[str, str] | None = None) -> web.Response:
+    """统一的 JSON 错误响应：``{error: code, message: 中文提示}``。"""
+    body: dict[str, Any] = {"error": code, "message": message}
+    if fields:
+        body["fields"] = fields
+    return web.json_response(body, status=status)
+
+
+def _detect_avatar_kind(payload: bytes) -> str:
+    """按魔数探测图片类型，返回 ``png`` / ``jpg`` / ``webp``，无法识别返回空串。"""
+    for signature, kind in _AVATAR_MAGIC_SIGNATURES:
+        if payload.startswith(signature):
+            return kind
+    # WebP: RIFF....WEBP
+    if len(payload) >= 12 and payload[:4] == b"RIFF" and payload[8:12] == b"WEBP":
+        return "webp"
+    return ""
+
+
+def _validate_avatar_payload(filename: str, payload: bytes) -> str | None:
+    """校验头像扩展名 / 大小 / 魔数；通过返回 None，否则返回中文错误提示。"""
+    if not filename:
+        return "上传文件缺少文件名"
+    extension = Path(filename).suffix.lower()
+    if extension not in AVATAR_EXTENSIONS:
+        return f"头像仅支持 PNG / JPG / WebP 格式，当前文件类型为 {extension or '（无扩展名）'}"
+    if len(payload) == 0:
+        return "上传的头像文件内容为空（0 字节）"
+    if len(payload) > AVATAR_MAX_BYTES:
+        return f"头像文件过大：{len(payload)} 字节，上限 {AVATAR_MAX_BYTES} 字节（5MB）"
+    detected = _detect_avatar_kind(payload)
+    if not detected:
+        return "文件内容不是合法的 PNG / JPG / WebP 图片（疑似扩展名伪装）"
+    if detected == "jpg" and extension not in {".jpg", ".jpeg"}:
+        return "文件扩展名与图片内容不一致（内容为 JPG）"
+    if detected != "jpg" and extension.lstrip(".") != detected:
+        return f"文件扩展名与图片内容不一致（内容为 {detected.upper()}）"
+    return None
+
+
+def _profile_payload(body: Any) -> dict[str, Any]:
+    """从请求体里取出档案字段字典（非字典一律视为空，交给校验报字段级错误）。"""
+    if not isinstance(body, dict):
+        return {}
+    source = body.get("profile") if isinstance(body.get("profile"), dict) else body
+    return dict(source)
+
+
+async def handle_list_ip_profiles(_request: web.Request) -> web.Response:
+    profiles = await asyncio.to_thread(ip_profile_store.list_profiles)
+    return web.json_response({"profiles": [profile.to_dict() for profile in profiles]})
+
+
+async def handle_create_ip_profile(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:
+        return _error("INVALID_JSON", "请求体必须是 JSON", 400)
+    try:
+        profile = await asyncio.to_thread(ip_profile_store.create_profile, _profile_payload(body))
+    except ProfileValidationError as exc:
+        return _error("VALIDATION_FAILED", str(exc), 422, fields=exc.fields)
+    return web.json_response({"profile": profile.to_dict()}, status=201)
+
+
+async def handle_update_ip_profile(request: web.Request) -> web.Response:
+    profile_id = request.match_info["profile_id"]
+    try:
+        body = await request.json()
+    except Exception:
+        return _error("INVALID_JSON", "请求体必须是 JSON", 400)
+    try:
+        profile = await asyncio.to_thread(
+            ip_profile_store.update_profile, profile_id, _profile_payload(body)
+        )
+    except ProfileNotFound:
+        return _error("PROFILE_NOT_FOUND", f"IP 档案不存在：{profile_id}", 404)
+    except ProfileValidationError as exc:
+        fields = dict(exc.fields)
+        if "id" in fields:
+            return _error("INVALID_PROFILE_ID", fields["id"], 400, fields=fields)
+        return _error("VALIDATION_FAILED", str(exc), 422, fields=fields)
+    return web.json_response({"profile": profile.to_dict()})
+
+
+async def handle_delete_ip_profile(request: web.Request) -> web.Response:
+    profile_id = request.match_info["profile_id"]
+    try:
+        await asyncio.to_thread(ip_profile_store.delete_profile, profile_id)
+    except ProfileNotFound:
+        return _error("PROFILE_NOT_FOUND", f"IP 档案不存在：{profile_id}", 404)
+    except ProfileValidationError as exc:
+        fields = dict(exc.fields)
+        if "id" in fields:
+            return _error("INVALID_PROFILE_ID", fields["id"], 400, fields=fields)
+        return _error("VALIDATION_FAILED", str(exc), 422, fields=fields)
+    return web.Response(status=204)
+
+
+async def handle_upload_ip_profile_avatar(request: web.Request) -> web.Response:
+    profile_id = request.match_info["profile_id"]
+    try:
+        reader = await request.multipart()
+    except Exception:
+        return _error("INVALID_ASSET", "请使用 multipart/form-data 上传头像（file 字段）", 422)
+
+    filename = ""
+    payload = bytearray()
+    while True:
+        part = await reader.next()
+        if part is None:
+            break
+        if part.name != "file":
+            continue
+        filename = part.filename or ""
+        while True:
+            chunk = await part.read_chunk(size=256 * 1024)
+            if not chunk:
+                break
+            payload.extend(chunk)
+            if len(payload) > AVATAR_MAX_BYTES:
+                return _error(
+                    "INVALID_ASSET",
+                    f"头像文件过大：超过上限 {AVATAR_MAX_BYTES} 字节（5MB）",
+                    422,
+                )
+
+    if not filename:
+        return _error("INVALID_ASSET", "请上传头像文件（multipart 的 file 字段）", 422)
+
+    problem = _validate_avatar_payload(filename, bytes(payload))
+    if problem:
+        return _error("INVALID_ASSET", problem, 422)
+
+    try:
+        saved_name = await asyncio.to_thread(
+            ip_profile_store.save_asset, profile_id, filename, bytes(payload)
+        )
+    except ProfileNotFound:
+        return _error("PROFILE_NOT_FOUND", f"IP 档案不存在：{profile_id}", 404)
+    except ProfileValidationError as exc:
+        fields = dict(exc.fields)
+        if "id" in fields:
+            return _error("INVALID_PROFILE_ID", fields["id"], 400, fields=fields)
+        message = "；".join(fields.values()) if fields else str(exc)
+        return _error("INVALID_ASSET", message or str(exc), 422, fields=fields)
+    except AssetNotFound as exc:
+        return _error("INVALID_ASSET", str(exc), 422)
+
+    try:
+        updated = await asyncio.to_thread(
+            ip_profile_store.update_profile, profile_id, {"avatar_file": saved_name}
+        )
+    except ProfileNotFound:
+        return _error("PROFILE_NOT_FOUND", f"IP 档案不存在：{profile_id}", 404)
+    except ProfileValidationError as exc:
+        return _error("INVALID_ASSET", str(exc), 422, fields=exc.fields)
+
+    return web.json_response({
+        "avatar_file": saved_name,
+        "avatarFile": saved_name,
+        "profile": updated.to_dict(),
     })
 
 
@@ -660,6 +861,11 @@ def create_app() -> web.Application:
     app.router.add_post("/api/extract/upload", handle_extract_from_upload)
     app.router.add_post("/api/extract/url", handle_extract_from_url)
     app.router.add_get("/api/references/{ref_id}/frames/{filename}", handle_reference_frame)
+    app.router.add_get("/api/ip-profiles", handle_list_ip_profiles)
+    app.router.add_post("/api/ip-profiles", handle_create_ip_profile)
+    app.router.add_put("/api/ip-profiles/{profile_id}", handle_update_ip_profile)
+    app.router.add_delete("/api/ip-profiles/{profile_id}", handle_delete_ip_profile)
+    app.router.add_post("/api/ip-profiles/{profile_id}/avatar", handle_upload_ip_profile_avatar)
     app.router.add_get("/api/skills", handle_list_skills)
     app.router.add_get("/api/skills/{skill_id}", handle_get_skill)
     app.router.add_get("/api/skills/{skill_id}/download", handle_download_skill)
