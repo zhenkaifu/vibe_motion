@@ -2348,6 +2348,548 @@ class FatalErrorFallbackStructureTest(unittest.TestCase):
 
 
 
+class ProjectIpDomGuardTest(unittest.TestCase):
+    """``web/static/app.js`` Project IP 三步渲染的 DOM 存在性防御回归（T15b）。
+
+    背景：切到 Project IP 模式时若 index.html 的某个 ``#pi-*`` 节点缺失，三步渲染
+    链路里任一 ``getElementById(...)`` 直接取属性就会 throw，异常冒泡打断
+    init/boot → 整个页面空白。
+
+    两条互补的断言路径：
+    1. **源码结构断言**（不依赖浏览器）：模式切换入口与三步渲染入口必须做存在性
+       校验、惰性创建与 toast 降级，且不允许再出现「裸 getElementById 直接取属性」；
+    2. **无头 DOM 实测**（若环境有 node）：在只有 body/#appShell 的空 DOM 里跑
+       ``piRenderWorkflowShell()``，断言不抛错且三类关键容器都渲染出骨架/空态文案。
+    """
+
+    APP_JS = WEB_DIR / "static" / "app.js"
+    # T15b 无头 DOM 校验脚本：内嵌在本测试文件里（本任务允许修改的文件只有
+    # web/static/app.js 与 web/test_server.py，不新增仓库文件）；测试运行时把这段
+    # JS 落到临时目录，再交给 node 执行，断言逻辑与浏览器无关。
+    HEADLESS_JS_SOURCE = r"""'use strict';
+    /**
+     * T15b 无头 DOM 校验（不依赖浏览器）：
+     *   用法: node <this-script>.js <app.js>
+     * 从 app.js 源码里抽出 T15b 的 DOM 存在性防御原语 + 三步渲染外壳函数，
+     * 在「只有 #appShell 的空 DOM」里跑 piRenderWorkflowShell()，最后把三步关键
+     * 容器的存在性与骨架/空态文案以 JSON 打到 stdout 最后一行。
+     */
+    const fs = require('fs');
+    const vm = require('vm');
+
+    const appPath = process.argv[2];
+
+    // ── 极简 DOM 模拟（只覆盖 T15b 三步外壳用到的 API）───────────────────────────
+    class FakeNode {
+      constructor(tag) {
+        this.tagName = String(tag || 'div').toUpperCase();
+        this.children = [];
+        this.parentElement = null;
+        this.attributes = {};
+        this.dataset = {};
+        this.style = {};
+        this._text = '';
+        this.hidden = false;
+        this.id = '';
+        this.className = '';
+        const set = new Set();
+        this.classList = {
+          add: (c) => set.add(c),
+          remove: (c) => set.delete(c),
+          toggle: (c, on) => (on ? set.add(c) : set.delete(c)),
+          contains: (c) => set.has(c),
+        };
+      }
+      get childElementCount() {
+        return this.children.length;
+      }
+      get textContent() {
+        if (this.children.length === 0) return this._text;
+        return this._text + this.children.map((c) => c.textContent).join('');
+      }
+      set textContent(v) {
+        this._text = String(v == null ? '' : v);
+        this.children = [];
+      }
+      appendChild(child) {
+        child.parentElement = this;
+        this.children.push(child);
+        return child;
+      }
+      removeChild(child) {
+        const i = this.children.indexOf(child);
+        if (i >= 0) this.children.splice(i, 1);
+        child.parentElement = null;
+        return child;
+      }
+      setAttribute(k, v) {
+        this.attributes[k] = String(v);
+        if (k === 'id') this.id = String(v);
+        if (k === 'class') this.className = String(v);
+      }
+      getAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+      }
+      querySelector(sel) {
+        const m = /^\[data-[\w-]+="([^"]+)"\]$/.exec(String(sel || ''));
+        if (!m) return null;
+        const attr = String(sel).slice(1, String(sel).lastIndexOf('='));
+        const key = attr.replace(/^data-/, '').replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        const search = (n) => {
+          for (const c of n.children) {
+            if (c.dataset[key] === m[1]) return c;
+            const deeper = search(c);
+            if (deeper) return deeper;
+          }
+          return null;
+        };
+        return search(this);
+      }
+      querySelectorAll() {
+        return [];
+      }
+      addEventListener() {}
+      removeEventListener() {}
+      closest() {
+        return null;
+      }
+    }
+
+    function walk(node, out) {
+      out.push(node);
+      node.children.forEach((c) => walk(c, out));
+      return out;
+    }
+
+    class FakeDocument {
+      constructor() {
+        this.body = new FakeNode('body');
+        this.readyState = 'complete';
+      }
+      createElement(tag) {
+        return new FakeNode(tag);
+      }
+      getElementById(id) {
+        return walk(this.body, []).find((n) => n.id === id) || null;
+      }
+      querySelector(sel) {
+        if (String(sel || '').startsWith('#')) return this.getElementById(String(sel).slice(1));
+        return null;
+      }
+      querySelectorAll() {
+        return [];
+      }
+      addEventListener() {}
+    }
+
+    const document = new FakeDocument();
+    // 空 DOM：只给 #appShell，#pi-* 容器全部缺失 —— 正是 T15b 要防的「空白页」场景
+    const appShell = document.createElement('div');
+    appShell.id = 'appShell';
+    document.body.appendChild(appShell);
+
+    const sandbox = {
+      document,
+      console: { log: () => {}, warn: () => {}, error: () => {}, info: () => {} },
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+      requestAnimationFrame: () => 0,
+      cancelAnimationFrame: () => {},
+      fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    };
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+
+    const src = fs.readFileSync(appPath, 'utf8');
+
+    /** 按花括号配平，从 signature 起抽出一个完整顶层函数源码。 */
+    function extractFunction(signature) {
+      const start = src.indexOf(signature);
+      if (start < 0) throw new Error('未找到函数：' + signature);
+      let i = src.indexOf('(', start);
+      let paren = 0;
+      let quote = '';
+      while (i < src.length) {
+        const ch = src[i];
+        if (quote) {
+          if (ch === quote && src[i - 1] !== '\\') quote = '';
+        } else if (ch === "'" || ch === '"' || ch === '`') {
+          quote = ch;
+        } else if (ch === '(') {
+          paren += 1;
+        } else if (ch === ')') {
+          paren -= 1;
+          if (paren === 0) break;
+        }
+        i += 1;
+      }
+      i += 1;
+      let depth = 0;
+      quote = '';
+      while (i < src.length) {
+        const ch = src[i];
+        if (quote) {
+          if (ch === quote && src[i - 1] !== '\\') quote = '';
+        } else if (ch === "'" || ch === '"' || ch === '`') {
+          quote = ch;
+        } else if (ch === '{') {
+          depth += 1;
+        } else if (ch === '}') {
+          depth -= 1;
+          if (depth === 0) return src.slice(start, i + 1);
+        }
+        i += 1;
+      }
+      throw new Error('函数花括号未配平：' + signature);
+    }
+
+    /** 抽取 const NAME = ...; 顶层声明（对象/数组字面量按括号配平）。 */
+    function extractConst(name) {
+      const re = new RegExp('const ' + name + ' = ');
+      const m = re.exec(src);
+      if (!m) throw new Error('未找到常量：' + name);
+      let i = m.index + m[0].length;
+      const open = src[i];
+      const close = open === '{' ? '}' : open === '[' ? ']' : null;
+      if (!close) return src.slice(m.index, src.indexOf(';', i) + 1);
+      let depth = 0;
+      let quote = '';
+      while (i < src.length) {
+        const ch = src[i];
+        if (quote) {
+          if (ch === quote && src[i - 1] !== '\\') quote = '';
+        } else if (ch === "'" || ch === '"' || ch === '`') {
+          quote = ch;
+        } else if (ch === open) {
+          depth += 1;
+        } else if (ch === close) {
+          depth -= 1;
+          if (depth === 0) return src.slice(m.index, i + 1);
+        }
+        i += 1;
+      }
+      throw new Error('常量未配平：' + name);
+    }
+
+    const pieces = [];
+    [
+      'PI_MODE_STORAGE_KEY',
+      'PI_MODES',
+      'PI_CONTAINER_SPEC',
+      'PI_REQUIRED_CONTAINER_IDS',
+      'PI_RENDER_STAGE_LABELS',
+      'PI_RENDER_STAGE_STEPS',
+    ].forEach((name) => {
+      try {
+        pieces.push(extractConst(name) + ';');
+      } catch (err) {
+        /* 常量缺失不致命：真被依赖时渲染阶段会抛错，payload.error 会抓到 */
+      }
+    });
+    [
+      'function piText(value)',
+      "function showToast(msg, type = 'info', duration = 0)",
+      'function normalizeStudioMode(mode)',
+      'function piSafeNode(id)',
+      'function piDomWarn(message)',
+      'function piEnsureViewRoot()',
+      'function piEnsureContainer(id, options = {})',
+      'function piEnsureSkeleton(container, message)',
+      'function piEnsureStepCapsules()',
+      'function piEnsureScenesArea()',
+      'function piEnsureRenderArea()',
+      'function piRenderWorkflowShell()',
+      'function piRenderEnsureStageChips()',
+    ].forEach((sig) => {
+      try {
+        pieces.push(extractFunction(sig));
+      } catch (err) {
+        /* 同上：让运行时错误显性化 */
+      }
+    });
+
+    let payload = { error: null };
+    try {
+      vm.createContext(sandbox);
+      vm.runInContext(pieces.join('\n\n'), sandbox, { filename: appPath, timeout: 20000 });
+      vm.runInContext('piRenderWorkflowShell();', sandbox, { filename: 't15b-runner', timeout: 20000 });
+    } catch (err) {
+      payload = { error: '三步渲染外壳在空 DOM 下抛错: ' + (err && err.stack ? err.stack : err) };
+      process.stdout.write(JSON.stringify(payload) + '\n');
+      process.exit(0);
+    }
+
+    const steps = document.getElementById('pi-steps');
+    const scenes = document.getElementById('pi-scenes');
+    const stages = document.getElementById('pi-progress-stages');
+    const result = document.getElementById('pi-result');
+    payload = {
+      error: null,
+      steps: {
+        present: !!steps,
+        childCount: steps ? steps.childElementCount : 0,
+        text: steps ? steps.textContent : '',
+      },
+      scenes: {
+        present: !!scenes,
+        childCount: scenes ? scenes.childElementCount : 0,
+        text: scenes ? scenes.textContent : '',
+      },
+      render: {
+        stagesPresent: !!stages,
+        stageChips: stages ? stages.childElementCount : 0,
+        resultPresent: !!result,
+        resultText: result ? result.textContent : '',
+      },
+    };
+    process.stdout.write(JSON.stringify(payload) + '\n');
+"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.source = cls.APP_JS.read_text(encoding="utf-8")
+
+    # ------------------------------------------------------------------ #
+    # 辅助
+    # ------------------------------------------------------------------ #
+    @classmethod
+    def _function_body(cls, signature: str) -> str:
+        """按花括号配平取出某个函数体的完整源码（含签名）。
+
+        注意：函数体起点必须是「参数列表闭合后的第一个 {」——``options = {}`` 这类
+        默认参数里的花括号会把配平起点带偏，抽出半个签名导致断言误报。
+        """
+        start = cls.source.find(signature)
+        if start < 0:
+            raise AssertionError(f"未找到函数：{signature}")
+        # 1) 先跳过参数列表（按圆括号配平，注意跳过字符串字面量）
+        i = cls.source.find("(", start)
+        paren = 0
+        quote = ""
+        while i < len(cls.source):
+            ch = cls.source[i]
+            if quote:
+                if ch == quote and cls.source[i - 1] != "\\":
+                    quote = ""
+            elif ch in ("'", '"', "`"):
+                quote = ch
+            elif ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren -= 1
+                if paren == 0:
+                    break
+            i += 1
+        # 2) 从参数列表之后开始配平函数体花括号
+        i += 1
+        depth = 0
+        while i < len(cls.source):
+            ch = cls.source[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return cls.source[start : i + 1]
+            i += 1
+        raise AssertionError(f"函数花括号未配平：{signature}")
+
+    # ------------------------------------------------------------------ #
+    # 1. 防御原语存在
+    # ------------------------------------------------------------------ #
+    def test_guard_primitives_exist(self) -> None:
+        for marker in (
+            "function piSafeNode(id)",
+            "function piDomWarn(message)",
+            "function piEnsureViewRoot()",
+            "function piEnsureContainer(id, options = {})",
+            "function piEnsureSkeleton(container, message)",
+        ):
+            self.assertIn(marker, self.source, f"缺少 T15b DOM 防御原语：{marker}")
+
+    def test_safe_node_never_throws_and_probes_by_id(self) -> None:
+        body = self._function_body("function piSafeNode(id)")
+        self.assertIn("getElementById", body, "piSafeNode 必须先探测既有节点")
+        self.assertIn("try {", body, "piSafeNode 必须 try 包裹：document 异常不得外泄")
+        self.assertIn("return null", body, "piSafeNode 取不到节点应返回 null 而非抛错")
+
+    def test_dom_warn_degrades_to_toast_then_console(self) -> None:
+        body = self._function_body("function piDomWarn(message)")
+        self.assertIn("showToast(", body, "piDomWarn 应优先给用户可见 toast")
+        self.assertIn("catch (err)", body, "toast 容器缺失时 piDomWarn 必须兜住，不得抛错")
+        self.assertIn("console.warn", body, "toast 失败应降级到控制台告警")
+
+    def test_ensure_container_is_lazy_and_creates_missing_node(self) -> None:
+        body = self._function_body("function piEnsureContainer(id, options = {})")
+        self.assertIn("piSafeNode(id)", body, "piEnsureContainer 应先探测既有节点（幂等）")
+        self.assertLess(
+            body.find("piSafeNode(id)"),
+            body.find("createElement("),
+            "piEnsureContainer 必须先查后建（已有节点一律复用）",
+        )
+        self.assertIn("node.id = id", body, "惰性创建的容器必须带上原 id，后续挂载才找得到")
+        self.assertIn("catch (err)", body, "创建失败应返回 null 而非抛错")
+
+    def test_ensure_skeleton_writes_readable_empty_state(self) -> None:
+        body = self._function_body("function piEnsureSkeleton(container, message)")
+        self.assertIn("childElementCount", body, "已有内容时不应覆盖架构好的骨架/内容")
+        self.assertIn("textContent", body, "空态文案必须用 textContent 写入（防 XSS）")
+        self.assertIn("内容准备中", body, "缺省空态文案不得为空串（否则仍是空白）")
+
+    # ------------------------------------------------------------------ #
+    # 2. 模式切换入口防御
+    # ------------------------------------------------------------------ #
+    def test_switch_studio_mode_is_wrapped_in_try(self) -> None:
+        body = self._function_body("function switchStudioMode(mode)")
+        self.assertIn("try {", body, "模式切换入口必须 try 包裹，避免 throw 打断 init")
+        self.assertIn("catch (err)", body)
+        self.assertIn("piSwitchStudioModeInner(mode)", body, "模式切换应委托给内部实现体")
+        self.assertIn("normalizeStudioMode(mode)", body, "异常时应回退到白名单归一化的安全模式")
+
+    def test_switch_mode_lazily_creates_view_and_runs_three_step_shell(self) -> None:
+        body = self._function_body("function piSwitchStudioModeInner(mode)")
+        self.assertIn("piEnsureViewRoot()", body, "视图根缺失时须惰性创建，否则整页空白")
+        self.assertIn("piRenderWorkflowShell()", body, "进入 Project IP 须跑三步渲染外壳")
+        self.assertIn("piDomWarn(", body, "视图容器造不出来应 toast 明示而非静默")
+        # 旧的裸取节点写法不得回潮
+        self.assertNotIn(
+            "const piView = document.getElementById('view-project-ip');",
+            self.source,
+            "view-project-ip 不得再裸取节点（缺失即 throw = 空白页）",
+        )
+
+    def test_bind_studio_mode_switch_cannot_break_init(self) -> None:
+        body = self._function_body("function bindStudioModeSwitch()")
+        self.assertEqual(body.count("try {"), 2, "bindStudioModeSwitch 的绑定与恢复都需 try 包裹")
+        self.assertEqual(body.count("catch (err)"), 2)
+        self.assertIn("piDomWarn(", body, "绑定/恢复失败要给出可读提示，不得静默空白")
+
+    # ------------------------------------------------------------------ #
+    # 3. 三步渲染外壳：胶囊 / 分镜区 / 渲染区
+    # ------------------------------------------------------------------ #
+    def test_three_step_shell_covers_capsules_scenes_render(self) -> None:
+        body = self._function_body("function piRenderWorkflowShell()")
+        for step in ("piEnsureStepCapsules()", "piEnsureScenesArea()", "piEnsureRenderArea()"):
+            self.assertIn(step, body, f"三步渲染外壳缺少步骤：{step}")
+        self.assertEqual(body.count("try {"), 3, "三步各自独立 try，单点缺失不得影响其余两步")
+        self.assertEqual(body.count("catch (err)"), 3)
+
+    def test_step_capsules_skeleton_when_container_missing(self) -> None:
+        body = self._function_body("function piEnsureStepCapsules()")
+        self.assertIn("piEnsureContainer('pi-steps')", body, "步骤胶囊容器须存在性校验 + 惰性创建")
+        self.assertIn("piDomWarn(", body, "造不出容器要 toast 并 return（不 throw）")
+        for label in ("导入项目", "审校分镜", "渲染成片"):
+            self.assertIn(label, body, f"步骤胶囊兜底文案缺少：{label}")
+
+    def test_scenes_area_gets_skeleton_empty_state(self) -> None:
+        body = self._function_body("function piEnsureScenesArea()")
+        self.assertIn("piEnsureContainer('pi-scenes')", body, "分镜区须存在性校验 + 惰性创建")
+        self.assertIn("piEnsureSkeleton(", body, "分镜区为空时要写入骨架/空态文案")
+        self.assertIn("pi-scenes-empty", body, "分镜空态节点缺失须惰性补齐")
+
+    def test_render_area_gets_stage_chips_and_result_empty_state(self) -> None:
+        body = self._function_body("function piEnsureRenderArea()")
+        self.assertIn("piEnsureContainer('pi-progress-stages')", body, "渲染阶段胶囊须存在性校验")
+        self.assertIn("piRenderEnsureStageChips()", body, "渲染区须补齐四阶段胶囊")
+        self.assertIn("piEnsureContainer('pi-result')", body, "渲染结果区须存在性校验")
+        self.assertIn("piEnsureSkeleton(", body, "渲染区空白要写入空态文案")
+
+    def test_stage_chips_and_scene_cards_no_longer_throw_on_missing_nodes(self) -> None:
+        chips = self._function_body("function piRenderEnsureStageChips()")
+        self.assertIn("piEnsureContainer('pi-progress-stages')", chips, "阶段胶囊应惰性创建容器")
+        self.assertNotIn("document.getElementById('pi-progress-stages')", chips)
+        cards = self._function_body("function renderSceneCards(plan)")
+        self.assertIn("piEnsureContainer('pi-scenes')", cards, "分镜列表应惰性创建容器")
+        self.assertNotIn("document.getElementById('pi-scenes')", cards)
+
+    def test_progress_helpers_use_safe_node_lookups(self) -> None:
+        for signature in (
+            "function piRenderUpdateProgress(info = {})",
+            "function piRenderResetProgress()",
+        ):
+            body = self._function_body(signature)
+            for node_id in ("pi-progress-fill", "pi-progress-stage", "pi-progress-pct"):
+                self.assertNotIn(
+                    f"document.getElementById('{node_id}')",
+                    body,
+                    f"{signature} 仍裸取 #{node_id}：节点缺失会 throw",
+                )
+            self.assertIn("piSafeNode(", body, f"{signature} 应改用 piSafeNode 安全取节点")
+
+    # ------------------------------------------------------------------ #
+    # 4. 边界：不改 index.html / styles.css，不破坏既有 T13 / T15a 行为
+    # ------------------------------------------------------------------ #
+    def test_index_html_and_styles_untouched_by_t15b(self) -> None:
+        index_html = (WEB_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        styles_css = (WEB_DIR / "static" / "styles.css").read_text(encoding="utf-8")
+        for marker in ("pi-skeleton-empty", "pi-fallback"):
+            self.assertNotIn(
+                marker, index_html,
+                f"index.html 不应新增 {marker}（T15b 边界：零改动 HTML）",
+            )
+            self.assertNotIn(
+                marker, styles_css,
+                f"styles.css 不应新增 {marker} 规则（T15b 边界：零改动 CSS）",
+            )
+
+    def test_existing_t13_and_t15a_behaviour_preserved(self) -> None:
+        for marker in (
+            "function normalizeStudioMode(mode)",
+            "function readStudioMode()",
+            "function piInstallFatalErrorFallback()",
+            "function piEdgeTtsApplySubmitGuard()",
+            "function piValidateAssetFile(",
+            "function piRenderSubmit()",
+            "function piGeneratePlan(",
+        ):
+            self.assertIn(marker, self.source, f"既有交付入口被破坏：{marker}")
+
+    # ------------------------------------------------------------------ #
+    # 5. 无头 DOM 实测：空 DOM 下三步外壳必须产出骨架/空态
+    # ------------------------------------------------------------------ #
+    def test_headless_dom_three_step_shell_renders_skeleton(self) -> None:
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("环境无 node，跳过无头 DOM 实测（源码结构断言已覆盖）")
+        self.assertTrue(
+            self.HEADLESS_JS_SOURCE.strip(),
+            "缺少无头 DOM 校验脚本源码（HEADLESS_JS_SOURCE 不得为空）",
+        )
+        # 脚本内嵌在测试里，落到临时目录执行（不新增仓库文件）
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script = Path(tmpdir) / "t15b_headless.js"
+            script.write_text(self.HEADLESS_JS_SOURCE, encoding="utf-8")
+            proc = subprocess.run(
+                [node, str(script), str(self.APP_JS)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                cwd=str(ROOT),
+            )
+        self.assertEqual(proc.returncode, 0, f"无头 DOM 脚本执行失败：{proc.stderr}")
+        payload = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertIsNone(payload.get("error"), f"空 DOM 下三步渲染抛错：{payload.get('error')}")
+
+        steps = payload["steps"]
+        self.assertTrue(steps["present"], "步骤胶囊容器未创建（缺 #pi-steps 时应惰性创建）")
+        self.assertEqual(steps["childCount"], 3, "步骤胶囊应兜底渲染三步占位")
+        self.assertIn("导入项目", steps["text"])
+
+        scenes = payload["scenes"]
+        self.assertTrue(scenes["present"], "分镜区未创建（缺 #pi-scenes 时应惰性创建）")
+        self.assertGreaterEqual(scenes["childCount"], 1, "分镜区空白：应渲染骨架或空态文案")
+        self.assertIn("还没有分镜", scenes["text"])
+
+        render = payload["render"]
+        self.assertTrue(render["stagesPresent"], "渲染阶段胶囊容器未创建")
+        self.assertEqual(render["stageChips"], 4, "渲染区应补齐四阶段胶囊")
+        self.assertTrue(render["resultPresent"], "渲染结果区未创建")
+        self.assertIn("尚未渲染", render["resultText"], "渲染区空白：应有明确空态文案")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

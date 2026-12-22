@@ -392,15 +392,150 @@ function normalizeStudioMode(mode) {
   return PI_MODES.includes(mode) ? mode : 'vibemotion';
 }
 
+// ── Project IP：DOM 存在性防御（T15b）────────────────────────────────────────
+//
+// 症状：切到 Project IP 模式时若 index.html 的某个 #pi-* 节点被裁剪/改名，三步
+// 渲染链路里任何一处 getElementById(...) 直接取属性就会 throw，异常顺着
+// init/boot 冒泡打断整条初始化链 —— 用户看到的是「整个页面空白」。
+// 策略：每个挂载点先探测、缺失则惰性创建（DOM API 现场造，index.html 零改动），
+// 造不出来就 toast 明示并 return，绝不让单点缺失拖死后半段渲染。
+
+/** 步骤胶囊 / 分镜区 / 渲染区的关键容器 id（模式切换时统一体检）。 */
+const PI_REQUIRED_CONTAINER_IDS = [
+  'pi-steps',
+  'pi-step-import',
+  'pi-step-scenes',
+  'pi-step-render',
+  'pi-scenes',
+  'pi-progress-stages',
+  'pi-result',
+];
+
+/** 关键容器 id → 惰性创建时的标签名与样式类。 */
+const PI_CONTAINER_SPEC = {
+  'pi-steps': { tag: 'ol', className: 'pi-steps' },
+  'pi-step-import': { tag: 'div', className: 'panel pi-panel' },
+  'pi-step-scenes': { tag: 'div', className: 'panel pi-panel' },
+  'pi-step-render': { tag: 'div', className: 'panel pi-panel' },
+  'pi-scenes': { tag: 'div', className: 'pi-scenes-list' },
+  'pi-scenes-empty': { tag: 'div', className: 'pi-scenes-empty empty-state' },
+  'pi-progress': { tag: 'div', className: 'pi-progress' },
+  'pi-progress-stages': { tag: 'div', className: 'pi-progress-stages' },
+  'pi-result': { tag: 'div', className: 'pi-result' },
+};
+
+/** 安全取节点：document 不可用 / id 为空一律返回 null（绝不抛错）。 */
+function piSafeNode(id) {
+  if (typeof document === 'undefined' || !document) return null;
+  const key = piText(id).trim();
+  if (!key) return null;
+  try {
+    return document.getElementById(key) || null;
+  } catch (err) {
+    return null;
+  }
+}
+
+/** 降级提示：优先 toast；toast 容器缺失时退到控制台，绝不再抛错。 */
+function piDomWarn(message) {
+  const text = piText(message).trim();
+  if (!text) return;
+  try {
+    showToast(text, 'error');
+    return;
+  } catch (err) {
+    /* showToast 内部节点缺失会抛错：降级到控制台告警，绝不二次中断渲染 */
+  }
+  try {
+    if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn(`[project-ip] ${text}`);
+    }
+  } catch (err) {
+    /* 控制台都不可用：无路可走，静默 */
+  }
+}
+
+/** Project IP 视图根惰性创建：返回既有节点或现场造的 section#view-project-ip。 */
+function piEnsureViewRoot() {
+  const existing = piSafeNode('view-project-ip');
+  if (existing) return existing;
+  if (typeof document === 'undefined' || !document || !document.body) return null;
+  try {
+    const view = document.createElement('section');
+    view.id = 'view-project-ip';
+    view.className = 'view';
+    view.hidden = true;
+    // 挂在 #appShell 内（若存在），否则挂 body，保证节点仍在脚本可控范围内
+    const host = piSafeNode('appShell') || document.body;
+    host.appendChild(view);
+    return view;
+  } catch (err) {
+    return null;
+  }
+}
+
+/**
+ * 确保某个 Project IP 关键容器存在：存在即复用，缺失则惰性创建并挂到
+ * #view-project-ip（其次 #appShell / body）。创建失败返回 null（调用方 return）。
+ * @returns {Element|null}
+ */
+function piEnsureContainer(id, options = {}) {
+  const existing = piSafeNode(id);
+  if (existing) return existing;
+  if (typeof document === 'undefined' || !document || !document.body) return null;
+  const spec = PI_CONTAINER_SPEC[id] || {};
+  try {
+    const node = document.createElement(options.tag || spec.tag || 'div');
+    node.id = id;
+    node.className = options.className || spec.className || 'pi-fallback';
+    const host = options.host || piEnsureViewRoot() || piSafeNode('appShell') || document.body;
+    host.appendChild(node);
+    return node;
+  } catch (err) {
+    return null;
+  }
+}
+
+/**
+ * 骨架 / 空态兜底：容器为空时写入明确中文文案，保证用户看到的不是空白。
+ * @returns {boolean} 是否写入/已具备兜底内容
+ */
+function piEnsureSkeleton(container, message) {
+  if (!container) return false;
+  const text = piText(message).trim();
+  try {
+    if (container.childElementCount > 0) return true;
+    const box = document.createElement('div');
+    box.className = 'pi-skeleton-empty';
+    box.dataset.piSkeleton = '1';
+    box.textContent = text || '内容准备中…';
+    container.appendChild(box);
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
+
 /**
  * 切换 Studio 工作模式：写 body/#appShell 的 data-studio-mode 与 localStorage，
  * 仅切换 #view-project-ip 与 VibeMotion 主视图的显隐；不触碰任何轮询定时器。
+ * T15b：整体 try 包裹 —— 节点缺失不得把 init 打断成空白页。
  */
 function switchStudioMode(mode) {
+  try {
+    return piSwitchStudioModeInner(mode);
+  } catch (err) {
+    piDomWarn(`Project IP 模式切换异常，已降级为安全布局：${err && err.message ? err.message : err}`);
+    return normalizeStudioMode(mode);
+  }
+}
+
+/** switchStudioMode 的实现体（被 try 包裹，异常不外泄）。 */
+function piSwitchStudioModeInner(mode) {
   const next = normalizeStudioMode(mode);
   piState.mode = next;
-  document.body.dataset.studioMode = next;
-  const shell = document.getElementById('appShell');
+  if (document.body) document.body.dataset.studioMode = next;
+  const shell = piSafeNode('appShell');
   if (shell) shell.dataset.studioMode = next;
   try {
     localStorage.setItem(PI_MODE_STORAGE_KEY, next);
@@ -415,8 +550,12 @@ function switchStudioMode(mode) {
   });
 
   const isProjectIp = next === 'project-ip';
-  const piView = document.getElementById('view-project-ip');
+  // 视图根缺失时惰性创建：否则「切到 Project IP 啥都不显示」= 整页空白。
+  const piView = piEnsureViewRoot();
+  if (!piView) piDomWarn('Project IP 视图容器缺失，无法显示三步工作流，请刷新页面重试');
   if (piView) piView.hidden = !isProjectIp;
+  // 进入 Project IP：先体检/补齐三步关键容器并渲染骨架，缺一个不影响其余区域。
+  if (isProjectIp) piRenderWorkflowShell();
   // 打开 Project IP 视图：拉取 IP 档案填充 #pi-profile-select（失败已在内部提示）
   if (isProjectIp) piLoadProfiles();
   document.querySelectorAll('.view').forEach((view) => {
@@ -683,10 +822,20 @@ function bindProjectIpStepOne() {
 
 /** 绑定 Studio 模式切换器：两个按钮 + 启动时按 localStorage 恢复。 */
 function bindStudioModeSwitch() {
-  document.querySelectorAll('.studio-mode-btn').forEach((btn) => {
-    btn.addEventListener('click', () => switchStudioMode(btn.dataset.mode));
-  });
-  switchStudioMode(piState.mode);
+  // T15b：init 入口整体 try —— 模式切换器节点缺失时不得把 bindEvents/boot 打断。
+  try {
+    document.querySelectorAll('.studio-mode-btn').forEach((btn) => {
+      btn.addEventListener('click', () => switchStudioMode(btn.dataset.mode));
+    });
+  } catch (err) {
+    piDomWarn(`模式切换按钮绑定失败：${err && err.message ? err.message : err}`);
+  }
+  // switchStudioMode 内部已 try 包裹 + 视图/容器惰性创建，这里再兜一层保险。
+  try {
+    switchStudioMode(piState.mode);
+  } catch (err) {
+    piDomWarn(`Studio 模式恢复失败，已使用默认布局：${err && err.message ? err.message : err}`);
+  }
 }
 // ── Navigation ───────────────────────────────────────────────────────────────
 
@@ -2055,6 +2204,114 @@ function bindEvents() {
   bindIpProfileModal();
 }
 
+// ── Project IP：三步渲染外壳的节点体检（T15b）────────────────────────────────
+//
+// 三步渲染 = 步骤胶囊（#pi-steps）→ 分镜区（#pi-scenes / #pi-scenes-empty）
+// → 渲染区（#pi-progress-stages / #pi-result）。每一步都先做存在性校验：
+// 节点在就复用它并补齐空态；节点缺失就惰性创建；彻底造不出来就 toast 提示并
+// 跳过该步 —— 任何一步失败都不允许 throw，也不允许影响其余两步的渲染。
+
+/** 步骤胶囊兜底：缺失时惰性创建 #pi-steps 并写入三步占位胶囊。 */
+function piEnsureStepCapsules() {
+  const steps = piEnsureContainer('pi-steps');
+  if (!steps) {
+    piDomWarn('步骤胶囊容器缺失且无法创建，已跳过步骤条渲染（其余区域不受影响）');
+    return null;
+  }
+  if (steps.childElementCount === 0) {
+    const labels = ['导入项目', '审校分镜', '渲染成片'];
+    labels.forEach((label, idx) => {
+      try {
+        const li = document.createElement('li');
+        li.className = `pi-step-item${idx === 0 ? ' active' : ''}`;
+        li.dataset.step = String(idx + 1);
+        li.dataset.piSkeleton = '1';
+        li.textContent = `${idx + 1}. ${label}`;
+        steps.appendChild(li);
+      } catch (err) {
+        /* 单条胶囊失败不影响其余 */
+      }
+    });
+  }
+  return steps;
+}
+
+/** 分镜区兜底：缺失时惰性创建列表与空态节点，并保证空态文案可读。 */
+function piEnsureScenesArea() {
+  const list = piEnsureContainer('pi-scenes');
+  if (!list) {
+    piDomWarn('分镜区容器缺失且无法创建，已跳过分镜区渲染（其余区域不受影响）');
+    return null;
+  }
+  let empty = piSafeNode('pi-scenes-empty');
+  if (!empty) {
+    empty = piEnsureContainer('pi-scenes-empty', { host: list.parentElement || undefined });
+    if (empty) {
+      try {
+        empty.textContent = '还没有分镜：先选好比例与时长，点「生成分镜方案」';
+      } catch (err) {
+        /* 文案写不进去也不阻断 */
+      }
+    }
+  }
+  // 列表为空且没有卡片时，至少给出骨架/空态文案，避免巨大空白区。
+  if (list.childElementCount === 0) {
+    piEnsureSkeleton(list, '还没有分镜：先在步骤 1 分析项目，再点「生成分镜方案」');
+  }
+  return list;
+}
+
+/** 渲染区兜底：四阶段胶囊 + 进度条 + 结果区都要有明确骨架，不能是空白。 */
+function piEnsureRenderArea() {
+  const stageWrap = piEnsureContainer('pi-progress-stages');
+  if (!stageWrap) {
+    piDomWarn('渲染阶段胶囊容器缺失且无法创建，已跳过阶段条渲染（其余区域不受影响）');
+  } else {
+    piRenderEnsureStageChips();
+  }
+  const result = piEnsureContainer('pi-result');
+  if (!result) {
+    piDomWarn('渲染结果区容器缺失且无法创建，渲染完成后将只用提示条告知结果');
+  } else if (result.childElementCount === 0) {
+    piEnsureSkeleton(result, '尚未渲染：在步骤 3 点「渲染成片」生成成片 MP4');
+  }
+  const progress = piSafeNode('pi-progress');
+  if (progress && progress.childElementCount === 0) {
+    piEnsureSkeleton(progress, '等待开始：渲染进度会在这里实时更新');
+  }
+  return { stageWrap, result };
+}
+
+/**
+ * Project IP 三步渲染外壳：模式切换到 project-ip 时调用（幂等）。
+ * 每一步独立 try —— 步骤胶囊 / 分镜区 / 渲染区任意一个节点缺失都不会让
+ * 其余区域空白，更不会把异常抛回 switchStudioMode 打断初始化。
+ * @returns {{steps: Element|null, scenes: Element|null, render: object}|null}
+ */
+function piRenderWorkflowShell() {
+  const out = { steps: null, scenes: null, render: null };
+  try {
+    out.steps = piEnsureStepCapsules();
+  } catch (err) {
+    piDomWarn(`步骤胶囊渲染失败，已跳过：${err && err.message ? err.message : err}`);
+  }
+  try {
+    out.scenes = piEnsureScenesArea();
+  } catch (err) {
+    piDomWarn(`分镜区渲染失败，已跳过：${err && err.message ? err.message : err}`);
+  }
+  try {
+    out.render = piEnsureRenderArea();
+  } catch (err) {
+    piDomWarn(`渲染区渲染失败，已跳过：${err && err.message ? err.message : err}`);
+  }
+  return out;
+}
+
+/** 关键容器体检结果（自测/验收用）：每个 id 是否存在（缺失不代表会崩溃）。 */
+function piWorkflowShellReport() {
+  return PI_REQUIRED_CONTAINER_IDS.map((id) => ({ id, present: Boolean(piSafeNode(id)) }));
+}
 // ── Project IP：步骤 2 分镜卡片渲染 / 编辑 / 单幕重生成（T13b）──────────────
 
 /** 取字符串字段的安全文本（null/undefined/对象一律收敛成空串）。 */
@@ -2493,13 +2750,19 @@ function renderPlanSceneCard(scene, index) {
 
 /** 渲染全部分镜卡片（空 plan 时切换空态）。 */
 function renderSceneCards(plan) {
-  const list = document.getElementById('pi-scenes');
-  const empty = document.getElementById('pi-scenes-empty');
-  if (!list) return;
+  // T15b：分镜列表缺失时惰性创建，造不出来就 toast 提示并 return（不 throw）。
+  const list = piEnsureContainer('pi-scenes');
+  if (!list) {
+    piDomWarn('分镜区容器缺失且无法创建，分镜卡片无法渲染，请刷新页面重试');
+    return;
+  }
+  const empty = piSafeNode('pi-scenes-empty');
   list.innerHTML = '';
   const scenes = plan && Array.isArray(plan.scenes) ? plan.scenes : [];
   if (!scenes.length) {
     if (empty) empty.hidden = false;
+    // 空 plan：列表本身也要有明确空态文案，不能只是空白容器。
+    piEnsureSkeleton(list, '还没有分镜：先在步骤 1 分析项目，再点「生成分镜方案」');
     return;
   }
   if (empty) empty.hidden = true;
@@ -2788,7 +3051,8 @@ function piRenderStageLabel(stage) {
  * 与之无关，这里只补齐 data-pi-stage 标记的新胶囊，保持幂等）。
  */
 function piRenderEnsureStageChips() {
-  const wrap = document.getElementById('pi-progress-stages');
+  // T15b：阶段胶囊容器缺失时惰性创建；造不出来返回 null，调用方一律 return 不 throw。
+  const wrap = piEnsureContainer('pi-progress-stages');
   if (!wrap) return null;
   PI_RENDER_STAGE_STEPS.forEach((step) => {
     if (wrap.querySelector(`[data-pi-stage="${step.key}"]`)) return;
@@ -2819,9 +3083,10 @@ function piRenderMarkStages(currentIdx) {
  */
 function piRenderUpdateProgress(info = {}) {
   const stage = piText(info.stage).trim();
-  const fillEl = document.getElementById('pi-progress-fill');
-  const stageEl = document.getElementById('pi-progress-stage');
-  const pctEl = document.getElementById('pi-progress-pct');
+  // T15b：进度区三个节点都走安全取法；单个缺失只跳过自身更新，不 throw。
+  const fillEl = piSafeNode('pi-progress-fill');
+  const stageEl = piSafeNode('pi-progress-stage');
+  const pctEl = piSafeNode('pi-progress-pct');
 
   // 进度只增不减：后端四阶段回调乱序 / 轮询抖动都不会让进度条回退。
   const previous = Number(piState.renderRatio) || 0;
@@ -2841,9 +3106,10 @@ function piRenderUpdateProgress(info = {}) {
 /** 重置进度区到「等待开始」。 */
 function piRenderResetProgress() {
   piState.renderRatio = 0;
-  const fillEl = document.getElementById('pi-progress-fill');
-  const stageEl = document.getElementById('pi-progress-stage');
-  const pctEl = document.getElementById('pi-progress-pct');
+  // T15b：节点缺失时安全跳过（piSafeNode 绝不抛错）。
+  const fillEl = piSafeNode('pi-progress-fill');
+  const stageEl = piSafeNode('pi-progress-stage');
+  const pctEl = piSafeNode('pi-progress-pct');
   if (fillEl) fillEl.style.width = '0%';
   if (stageEl) stageEl.textContent = '等待开始';
   if (pctEl) pctEl.textContent = '0%';
