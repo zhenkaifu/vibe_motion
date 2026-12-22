@@ -81,9 +81,31 @@ from video_extractor import REFERENCES_DIR, VIDEO_EXTS, download_reference_video
 from visual_themes import list_visual_themes  # noqa: E402
 from vocal_separator import has_demucs  # noqa: E402
 
+# 项目启动视频（T11）三件套：仓库分析 / 分镜编排 / 渲染编排。
+# 与上面同理走「包优先」导入，保证异常类型与 ``pipeline.*`` 内部抛出的完全一致
+# （否则 except 匹配不到，可执行错误码会退化成 INTERNAL）。
+try:  # 作为包导入
+    from pipeline.project_director import build_launch_plan, regenerate_scene  # noqa: E402
+    from pipeline.project_runner import RenderError, run_project_render  # noqa: E402
+    from pipeline.repo_analyzer import AnalyzerError, analyze_repo  # noqa: E402
+except ImportError:  # pragma: no cover - 兜底：作为顶层模块导入
+    from project_director import build_launch_plan, regenerate_scene  # type: ignore  # noqa: E402
+    from project_runner import RenderError, run_project_render  # type: ignore  # noqa: E402
+    from repo_analyzer import AnalyzerError, analyze_repo  # type: ignore  # noqa: E402
+
 STATIC_DIR = ROOT / "web" / "static"
 OUT_DIR = REMOTION_DIR / "out"
 JOBS_FILE = ROOT / "templates" / "jobs.json"
+
+#: 项目素材落盘根目录（素材落在 ``PROJECTS_DIR/{会话目录}/assets/`` 下）。
+#: 单独提成模块级变量，测试可整体指向临时目录，避免污染仓库 ``templates/``。
+PROJECTS_DIR = ROOT / "templates" / "projects"
+
+#: ``bgmPath`` 白名单目录之一（模板 / 曲库素材根）。
+TEMPLATES_LIBRARY_DIR = ROOT / "templates" / "library"
+
+#: run_project_render 的 workdir 默认值（``remotion/``）；测试可替换为临时目录。
+PROJECT_RENDER_WORKDIR = REMOTION_DIR
 
 _JOBS_LOCK = threading.Lock()
 _RENDER_LOCK = threading.Lock()
@@ -1350,6 +1372,966 @@ async def handle_output_video(request: web.Request) -> web.StreamResponse:
     return web.FileResponse(path)
 
 
+# ── 项目启动视频（Repo → 分镜 → 渲染）────────────────────────────────────────
+#: 项目素材数量上限（0~5 张截图 / 录屏）
+PROJECT_ASSET_MAX_COUNT = 5
+#: 单张截图 / 单段录屏上限：20MB
+PROJECT_ASSET_MAX_BYTES = 20 * 1024 * 1024
+#: 截图类素材扩展名（静态文件，配合魔数校验）
+PROJECT_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+#: 录屏类素材扩展名（时长 3~15 秒的屏幕录制）
+PROJECT_VIDEO_EXTENSIONS = {".mp4", ".mov"}
+#: 允许的全部素材扩展名
+PROJECT_ASSET_EXTENSIONS = PROJECT_IMAGE_EXTENSIONS | PROJECT_VIDEO_EXTENSIONS
+#: 单幕重生成允许的 patch 字段（与 project_director.regenerate_scene 对齐）
+PROJECT_PATCH_FIELDS = ("narration", "headline", "code_snippet")
+#: 素材文件名里出现这些词一律拒绝（私钥 / 环境配置不允许走素材通道）
+_PROJECT_SENSITIVE_NAME_TOKENS = (
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "private_key", "privatekey",
+    ".env", "credential", "secret",
+)
+#: 渲染四阶段的进度刻度（与 project_runner 的 progress_cb 文案一致）
+_PROJECT_STAGE_PROGRESS = {"配音": 10, "音效": 35, "渲染": 60, "封包": 95, "done": 100}
+#: 不允许经单幕 patch 篡改的帧布局 / 结构字段（仅用于给出更好懂的错误提示）
+_PROJECT_LOCKED_PATCH_FIELDS = (
+    "id", "kind", "startFrame", "durationInFrames", "events", "payload", "scene",
+    "metadata", "scenes",
+)
+
+
+def _new_project_dir() -> str:
+    """为一次上传会话生成素材目录名（``"p-" + uuid``，不直接暴露给前端做路径）。"""
+    return f"p-{uuid.uuid4().hex[:12]}"
+
+
+def _project_asset_path(asset_id: Any) -> Path | None:
+    """按 ``asset_id`` 还原素材绝对路径（严格边界校验，非法一律返回 None）。
+
+    ``asset_id`` 形如 ``{会话目录}/{basename}``；前端可见的是 id 而不是路径，
+    因此这里必须逐段校验：只允许两段、无 ``..`` / 隐藏文件 / 分隔符 / 盘符。
+    任何不合法（含路径穿越）都返回 None，由调用方映射成 404。
+    """
+    if not isinstance(asset_id, str):
+        return None
+    raw = asset_id.strip()
+    if not raw or "\x00" in raw:
+        return None
+    unified = raw.replace("\\", "/")
+    # Windows 盘符 / UNC 前缀：绝不允许出现在 asset_id 里
+    if unified.startswith("/") or ":" in unified:
+        return None
+    parts = unified.split("/")
+    if len(parts) != 2:
+        return None
+    # 会话目录段必须是 _new_project_dir() 生成的 "p-" + hex：任何非 p- 前缀的
+    # 第一段都不可能是本服务落盘的素材目录，直接拒绝（收紧边界，不影响既有数据）。
+    if not parts[0].startswith("p-"):
+        return None
+    for part in parts:
+        if not part or part in {".", ".."}:
+            return None
+        if part.startswith("."):
+            return None
+    extension = Path(parts[1]).suffix.lower()
+    if extension not in PROJECT_ASSET_EXTENSIONS:
+        return None
+    try:
+        root = PROJECTS_DIR.resolve()
+        target = (root / parts[0] / "assets" / parts[1]).resolve()
+    except OSError:  # pragma: no cover - 极端 IO 异常
+        return None
+    # 双保险：解析后的真实路径必须仍在 PROJECTS_DIR 内
+    try:
+        target.relative_to(root)
+    except ValueError:
+        return None
+    return target
+
+
+def _detect_project_asset_kind(payload: bytes) -> str:
+    """按魔数探测素材类型，返回 ``png`` / ``jpg`` / ``webp`` / ``mp4`` / ``mov``。"""
+    if payload.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if payload.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if len(payload) >= 12 and payload[:4] == b"RIFF" and payload[8:12] == b"WEBP":
+        return "webp"
+    if len(payload) >= 12 and payload[4:8] == b"ftyp":
+        brand = payload[8:12]
+        return "mov" if brand == b"qt  " else "mp4"
+    return ""
+
+
+def _validate_project_asset(filename: str, payload: bytes) -> str | None:
+    """校验项目素材的扩展名 / 大小 / 魔数；通过返回 None，否则返回中文提示。"""
+    if not filename:
+        return "上传文件缺少文件名"
+    extension = Path(filename).suffix.lower()
+    if extension not in PROJECT_ASSET_EXTENSIONS:
+        return (
+            "项目素材仅支持 PNG / JPG / WebP 截图或 MP4 / MOV 录屏，"
+            f"当前文件类型为 {extension or '（无扩展名）'}"
+        )
+    if len(payload) == 0:
+        return "上传的素材文件内容为空（0 字节）"
+    if len(payload) > PROJECT_ASSET_MAX_BYTES:
+        return (
+            f"素材文件过大：{len(payload)} 字节，"
+            f"上限 {PROJECT_ASSET_MAX_BYTES} 字节（20MB）"
+        )
+    detected = _detect_project_asset_kind(payload)
+    if not detected:
+        return "文件内容不是合法的 PNG / JPG / WebP / MP4 / MOV 素材（疑似扩展名伪装）"
+    if detected == "jpg":
+        expected = {".jpg", ".jpeg"}
+        if extension not in expected:
+            return "文件扩展名与素材内容不一致（内容为 JPG）"
+        return None
+    if detected in {"mp4", "mov"}:
+        if extension not in PROJECT_VIDEO_EXTENSIONS:
+            return f"文件扩展名与素材内容不一致（内容为 {detected.upper()} 视频）"
+        return None
+    if extension.lstrip(".") != detected:
+        return f"文件扩展名与素材内容不一致（内容为 {detected.upper()}）"
+    return None
+
+
+def _safe_upload_name(filename: str) -> str | None:
+    """把上传文件名归一化成安全 basename（拒绝穿越 / 隐藏文件 / 敏感后缀）。"""
+    raw = str(filename or "").replace("\\", "/").strip()
+    if not raw or "\x00" in raw:
+        return None
+    if any(segment == ".." for segment in raw.split("/")):
+        return None
+    name = raw.split("/")[-1].strip()
+    if not name or name.startswith("."):
+        return None
+    lowered = name.lower()
+    if lowered in {".env", ".env.local", "id_rsa", "id_ed25519"}:
+        return None
+    if lowered.endswith((".pem", ".key", ".p12", ".pfx")):
+        return None
+    # 敏感词 + 合法扩展名（如 id_rsa.png / .env.png）同样拒绝：
+    # 私钥、环境配置绝不允许借素材通道落盘或被回读。
+    if any(token in lowered for token in _PROJECT_SENSITIVE_NAME_TOKENS):
+        return None
+    return name
+
+
+def _has_path_traversal(value: str) -> bool:
+    raw = str(value or "")
+    unified = raw.replace("\\", "/")
+    if ".." in unified.split("/"):
+        return True
+    if raw.startswith("/") or ":" in raw:
+        return True
+    return "\x00" in raw
+
+
+def _has_repo_path_traversal(value: str) -> bool:
+    """仓库根目录路径的穿越校验（允许绝对路径，仅拒绝 '..' 片段与 NUL）。
+
+    与 _has_path_traversal 的区别：仓库分析接口的入参本就是本机绝对路径，
+    不能套用「以 / 开头即穿越」的相对路径规则；越界与存在性由 repo_analyzer
+    的 _safe_resolve 兜底（拒绝 '..' 片段、存在性校验、符号链接真实目标校验）。
+    这样 /repo/../../etc 会被诊断成 PATH_TRAVERSAL，/repo/not-exist 会被诊断成
+    PATH_NOT_FOUND，不会把所有绝对路径一刀切拒绝。
+    """
+    raw = str(value or "")
+    unified = raw.replace("\\", "/")
+    if ".." in unified.split("/"):
+        return True
+    # UNC 前缀（//host/share、\\\\host\\share）一律前置拒绝：仓库分析入参只应
+    # 是本机单根绝对路径，双斜杠会让路径语义漂移到网络共享上。
+    if unified.startswith("//"):
+        return True
+    return "\x00" in raw
+
+
+def _project_error(code: str, message: str, status: int, **extra: Any) -> web.Response:
+    """项目接口统一错误响应：``{error, message, ...extra}``。"""
+    body: dict[str, Any] = {"error": code, "message": message}
+    body.update(extra)
+    return web.json_response(body, status=status)
+
+
+async def handle_analyze_project(request: web.Request) -> web.Response:
+    """POST /api/projects/analyze：``{path}`` → ProjectBrief。"""
+    try:
+        body = await request.json()
+    except Exception:
+        return _project_error("INVALID_BODY", "请求体必须是 JSON：{path: 仓库绝对路径}", 422)
+    if not isinstance(body, dict):
+        return _project_error("INVALID_BODY", "请求体必须是 JSON 对象：{path: 仓库绝对路径}", 422)
+    repo_path = body.get("path")
+    if not isinstance(repo_path, str) or not repo_path.strip():
+        return _project_error(
+            "INVALID_PATH", "仓库路径不能为空：请传入本机已存在的绝对路径", 422
+        )
+    if _has_repo_path_traversal(repo_path):
+        return _project_error(
+            "PATH_TRAVERSAL",
+            "检测到路径穿越，已拒绝：请传入仓库根目录的绝对路径，不要用 '..' 访问仓库之外的目录",
+            422,
+        )
+    try:
+        brief = await asyncio.to_thread(analyze_repo, repo_path.strip())
+    except AnalyzerError as exc:
+        message = exc.message or str(exc)
+        if getattr(exc, "hint", ""):
+            message = f"{message}（{exc.hint}）"
+        return _project_error(
+            getattr(exc, "code", "ANALYZER_ERROR") or "ANALYZER_ERROR", message, 422
+        )
+    except Exception as exc:  # pragma: no cover - 兜底
+        return _project_error("INTERNAL", f"仓库分析失败：{exc}", 500)
+    return web.json_response({"brief": brief.to_dict()})
+
+
+async def handle_upload_project_assets(request: web.Request) -> web.Response:
+    """POST /api/projects/assets：multipart 上传 0~5 个素材，返回 asset_id 清单。"""
+    try:
+        reader = await request.multipart()
+    except Exception:
+        return _project_error(
+            "INVALID_ASSET", "请使用 multipart/form-data 上传素材（files 字段）", 422
+        )
+
+    session_dir = _new_project_dir()
+    target_dir = PROJECTS_DIR / session_dir / "assets"
+    collected: list[tuple[str, bytes]] = []
+    try:
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            if part.name != "files":
+                continue
+            if len(collected) >= PROJECT_ASSET_MAX_COUNT:
+                return _project_error(
+                    "TOO_MANY_ASSETS",
+                    f"素材数量超限：最多上传 {PROJECT_ASSET_MAX_COUNT} 个文件",
+                    422,
+                )
+            filename = part.filename or ""
+            safe_name = _safe_upload_name(filename)
+            if safe_name is None:
+                return _project_error(
+                    "INVALID_ASSET",
+                    f"文件名不合法：{filename!r}（不允许路径穿越 / 隐藏文件 / 私钥文件）",
+                    422,
+                )
+            payload = bytearray()
+            oversize = False
+            while True:
+                chunk = await part.read_chunk(size=256 * 1024)
+                if not chunk:
+                    break
+                payload.extend(chunk)
+                if len(payload) > PROJECT_ASSET_MAX_BYTES:
+                    # 流式截断：超限立刻停止读取，不把整块载荷读进内存
+                    oversize = True
+                    break
+            if oversize:
+                return _project_error(
+                    "INVALID_ASSET",
+                    f"素材文件过大：{safe_name} 超过上限 "
+                    f"{PROJECT_ASSET_MAX_BYTES} 字节（20MB）",
+                    422,
+                )
+            problem = _validate_project_asset(safe_name, bytes(payload))
+            if problem:
+                return _project_error("INVALID_ASSET", problem, 422)
+            collected.append((safe_name, bytes(payload)))
+    except Exception as exc:  # pragma: no cover - multipart 解析异常
+        return _project_error("INVALID_ASSET", f"解析上传素材失败：{exc}", 422)
+
+    assets: list[dict[str, Any]] = []
+    if collected:
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return _project_error("STORAGE_ERROR", f"创建素材目录失败：{exc}", 500)
+        taken: set[str] = set()
+        for index, (safe_name, data) in enumerate(collected, start=1):
+            # 按「最后一个点」切分：shot.v2.png 去重后是 shot.v2-2.png（扩展名不漂移）；
+            # 无扩展名时 dot/suffix 为空，退化成 name-2，仍是合法 basename。
+            stem, dot, suffix = safe_name.rpartition(".")
+            if not dot:
+                stem, suffix = safe_name, ""
+            name = safe_name
+            offset = 1
+            while name.lower() in taken:
+                offset += 1
+                name = f"{stem}-{offset}{dot}{suffix}"
+            taken.add(name.lower())
+            destination = target_dir / name
+            try:
+                destination.write_bytes(data)
+            except OSError as exc:
+                return _project_error(
+                    "STORAGE_ERROR", f"写入素材 {name} 失败：{exc}", 500
+                )
+            asset_id = f"{session_dir}/{name}"
+            assets.append({
+                "asset_id": asset_id,
+                "filename": safe_name,
+                "uploaded_name": safe_name,
+                "kind": "video" if Path(name).suffix.lower() in PROJECT_VIDEO_EXTENSIONS else "image",
+                "size": len(data),
+                "url": f"/api/projects/assets/{asset_id}",
+                "index": index,
+            })
+
+    return web.json_response({
+        "session": session_dir,
+        "assets": assets,
+        "asset_ids": [item["asset_id"] for item in assets],
+    })
+
+
+def _resolve_profile_for_plan(profile_id: Any) -> tuple[Any, web.Response | None]:
+    """按 ``ip_profile_id`` 取 IP 档案；缺失/非法返回 404 或 422 响应。"""
+    if not isinstance(profile_id, str) or not profile_id.strip():
+        return None, _project_error(
+            "PROFILE_NOT_FOUND", "缺少 ip_profile_id：请先创建并选择一个 IP 档案", 404
+        )
+    try:
+        profile = ip_profile_store.get_profile(profile_id.strip())
+    except ProfileNotFound:
+        return None, _project_error(
+            "PROFILE_NOT_FOUND", f"IP 档案不存在：{profile_id}", 404
+        )
+    except ProfileValidationError as exc:
+        fields = dict(getattr(exc, "fields", {}) or {})
+        return None, _project_error(
+            "INVALID_PROFILE_ID", str(exc) or "IP 档案 id 不合法", 400, fields=fields
+        )
+    return profile, None
+
+
+def _normalize_asset_ids(raw: Any) -> tuple[list[str], web.Response | None]:
+    """校验 ``asset_ids`` 均为已登记的素材（不合法 → 422）。"""
+    if raw is None:
+        return [], None
+    if not isinstance(raw, list):
+        return [], _project_error(
+            "INVALID_ASSET", "asset_ids 必须是素材 id 数组，例如 ['p-xxx/a.png']", 422
+        )
+    if len(raw) > PROJECT_ASSET_MAX_COUNT:
+        return [], _project_error(
+            "TOO_MANY_ASSETS",
+            f"素材数量超限：最多绑定 {PROJECT_ASSET_MAX_COUNT} 个素材",
+            422,
+        )
+    resolved: list[str] = []
+    for item in raw:
+        path = _project_asset_path(item)
+        if path is None or not path.is_file():
+            return [], _project_error(
+                "ASSET_NOT_FOUND",
+                f"素材不存在或 id 非法：{item!r}；请重新上传后再提交分镜",
+                422,
+            )
+        resolved.append(str(item).strip())
+    return resolved, None
+
+
+def _bind_ui_asset(plan: dict[str, Any], asset_urls: list[str]) -> dict[str, Any]:
+    """把 ui_showcase 幕的 ``payload.asset`` 绑定为第一张截图的回读 url。
+
+    只有图片素材能上屏（录屏不写进 ui_showcase），没有图片时保持 ``None``，
+    由渲染层走占位框分支，绝不假装已有截图。既有 asset 只在本批
+    ``asset_urls`` 内才保留，否则一律换成本批第一张——防止旧上传残留或
+    外部注入的脏素材借整片编排继续留在 plan 里。
+    """
+    if not asset_urls:
+        return plan
+    scenes = plan.get("scenes")
+    if not isinstance(scenes, list):
+        return plan
+    for scene in scenes:
+        if not isinstance(scene, dict) or scene.get("kind") != "ui_showcase":
+            continue
+        payload = scene.get("payload")
+        if not isinstance(payload, dict):
+            payload = {}
+            scene["payload"] = payload
+        if payload.get("asset") and payload["asset"] in asset_urls:
+            return plan
+        payload["asset"] = asset_urls[0]
+        return plan
+    return plan
+
+
+def _validate_plan_asset_references(plan: dict[str, Any]) -> web.Response | None:
+    """校验 plan 内嵌素材引用（``payload.asset``）均为本服务回读 url 且素材存在。
+
+    前端回传的 plan 不可直接信任：只允许 ``/api/projects/assets/{asset_id}``
+    形态的相对回读 url，asset_id 必须逐段通过 _project_asset_path 的边界
+    校验（basename + 白名单扩展名 + 禁止 ``..`` / 绝对路径 / 盘符）且文件真实
+    存在；外部 URL、``../`` 越界串一律 422，避免绕过 _normalize_asset_ids /
+    _project_asset_path 的目录穿越防护。
+    """
+    scenes = plan.get("scenes")
+    if not isinstance(scenes, list):
+        return None
+    for scene in scenes:
+        if not isinstance(scene, dict):
+            continue
+        payload = scene.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        asset = payload.get("asset")
+        if asset is None or asset == "":
+            continue
+        prefix = "/api/projects/assets/"
+        if not isinstance(asset, str) or not asset.startswith(prefix):
+            return _project_error(
+                "INVALID_ASSET",
+                f"分镜幕 {scene.get('id')!r} 的素材引用非法：{asset!r}"
+                f"（仅允许 {prefix} 形态的站内回读 url）",
+                422,
+            )
+        asset_id = asset[len(prefix):]
+        path = _project_asset_path(asset_id)
+        if path is None or not path.is_file():
+            return _project_error(
+                "ASSET_NOT_FOUND",
+                f"分镜幕 {scene.get('id')!r} 引用的素材不存在或已过期："
+                f"{asset_id!r}；请重新上传后再提交",
+                422,
+            )
+    return None
+
+
+def _scene_snapshot(plan: dict[str, Any], scene_id: str) -> dict[str, Any] | None:
+    """取出单幕的帧布局快照（用于前端确认重生成未改时间轴）。"""
+    scenes = plan.get("scenes")
+    if not isinstance(scenes, list):
+        return None
+    for scene in scenes:
+        if isinstance(scene, dict) and str(scene.get("id")) == str(scene_id):
+            return {
+                "id": scene.get("id"),
+                "kind": scene.get("kind"),
+                "startFrame": scene.get("startFrame"),
+                "durationInFrames": scene.get("durationInFrames"),
+                "events": scene.get("events") or [],
+            }
+    return None
+
+
+async def handle_plan_project(request: web.Request) -> web.Response:
+    """POST /api/projects/plan：brief + asset_ids + options → ProjectLaunchPlan。"""
+    try:
+        body = await request.json()
+    except Exception:
+        return _project_error("INVALID_BODY", "请求体必须是 JSON 对象", 422)
+    if not isinstance(body, dict):
+        return _project_error("INVALID_BODY", "请求体必须是 JSON 对象", 422)
+
+    # ── 单幕重建：body 含 scene_id + patch 时只重建该幕 ────────────────────
+    scene_id = body.get("scene_id")
+    if isinstance(scene_id, str) and scene_id.strip():
+        base_plan = body.get("plan")
+        if not isinstance(base_plan, dict):
+            return _project_error(
+                "INVALID_BODY",
+                "单幕重生成需要同时传入 plan（完整 ProjectLaunchPlan 字典）与 patch",
+                422,
+            )
+        patch = body.get("patch")
+        if patch is None:
+            patch = {}
+        if not isinstance(patch, dict):
+            return _project_error(
+                "INVALID_PATCH",
+                "patch 必须是对象，例如 {narration: '新旁白'}；可用字段："
+                + " / ".join(PROJECT_PATCH_FIELDS),
+                422,
+            )
+        unknown = [key for key in patch if key not in PROJECT_PATCH_FIELDS]
+        if unknown:
+            locked = [key for key in unknown if key in _PROJECT_LOCKED_PATCH_FIELDS]
+            detail = "可用字段：" + " / ".join(PROJECT_PATCH_FIELDS)
+            if locked:
+                detail = (
+                    f"帧布局字段不可经 patch 篡改：{locked}（单幕重生成只改文案，不动时间轴）；"
+                    + detail
+                )
+            return _project_error(
+                "INVALID_PATCH",
+                f"patch 含未知字段 {unknown}；{detail}",
+                422,
+            )
+        # 前端回传的 base_plan 不可直接信任：先按与 _normalize_asset_ids 同源的
+        # 边界规则校验内嵌素材引用（外部 URL / ../ 一律拒绝），再校验随请求传入
+        # 的 ip_profile_id，全部通过后才交给 regenerate_scene。
+        asset_error = _validate_plan_asset_references(base_plan)
+        if asset_error is not None:
+            return asset_error
+        profile_id = body.get("ip_profile_id")
+        if profile_id is not None:
+            _profile, profile_error = _resolve_profile_for_plan(profile_id)
+            if profile_error is not None:
+                return profile_error
+        try:
+            rebuilt = await asyncio.to_thread(regenerate_scene, base_plan, scene_id.strip(), patch)
+        except ValueError as exc:
+            return _project_error("INVALID_PATCH", str(exc), 422)
+        except Exception as exc:  # pragma: no cover - 兜底
+            return _project_error("INTERNAL", f"单幕重生成失败：{exc}", 500)
+        return web.json_response({
+            "plan": rebuilt,
+            "scene_id": scene_id.strip(),
+            "scene": _scene_snapshot(rebuilt, scene_id.strip()),
+        })
+
+    # ── 整片编排 ───────────────────────────────────────────────────────────
+    brief = body.get("brief")
+    if not isinstance(brief, dict) or not brief:
+        return _project_error(
+            "INVALID_BRIEF", "brief 不能为空：请先调用 /api/projects/analyze 获取仓库洞察", 422
+        )
+
+    profile, profile_error = _resolve_profile_for_plan(body.get("ip_profile_id"))
+    if profile_error is not None:
+        return profile_error
+
+    asset_urls: list[str] = []
+    ids, ids_error = _normalize_asset_ids(body.get("asset_ids"))
+    if ids_error is not None:
+        return ids_error
+    for asset_id in ids:
+        if Path(asset_id).suffix.lower() in PROJECT_IMAGE_EXTENSIONS:
+            asset_urls.append(f"/api/projects/assets/{asset_id}")
+
+    options = body.get("options")
+    if options is not None and not isinstance(options, dict):
+        return _project_error(
+            "INVALID_OPTIONS", "options 必须是对象：{aspect_ratio, duration, voice_provider}", 422
+        )
+    try:
+        plan = await asyncio.to_thread(
+            build_launch_plan, brief, profile.to_dict(), options or {}
+        )
+    except ValueError as exc:
+        return _project_error("INVALID_OPTIONS", str(exc), 422)
+    except Exception as exc:  # pragma: no cover - 兜底
+        return _project_error("INTERNAL", f"分镜编排失败：{exc}", 500)
+
+    plan = _bind_ui_asset(plan, asset_urls)
+    return web.json_response({"plan": plan, "asset_urls": asset_urls})
+
+
+def _make_project_job(plan: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
+    """构造项目渲染 job 记录（复用 _JOBS 结构与前端轮询契约）。"""
+    job_id = f"proj-{uuid.uuid4().hex[:10]}"
+    now = int(time.time())
+    metadata = plan.get("metadata") if isinstance(plan.get("metadata"), dict) else {}
+    return {
+        "id": job_id,
+        "type": "project",
+        "status": "queued",
+        "stage": "queued",
+        "progress": 0,
+        "message": "任务已创建，准备启动项目渲染…",
+        "logs": [{
+            "time": time.strftime("%H:%M:%S"),
+            "stage": "queued",
+            "message": "项目渲染任务已创建（配音 → 音效 → 渲染 → 封包）",
+        }],
+        "createdAt": now,
+        "updatedAt": now,
+        "options": dict(options),
+        "scenes": len(plan.get("scenes") or []) if isinstance(plan.get("scenes"), list) else 0,
+        "durationSeconds": metadata.get("durationSeconds"),
+        "result": None,
+        "error": None,
+        "retriable": False,
+    }
+
+
+def _project_progress_cb(job_id: str, stage: str, progress: float) -> None:
+    """把 ``project_runner`` 的阶段进度写进 ``_JOBS``。"""
+    try:
+        value = float(progress)
+    except (TypeError, ValueError):
+        value = 0.0
+    # project_runner 的 progress 是 0~1 小数，前端统一按 0~100 展示
+    percent = int(round(max(0.0, min(value, 1.0)) * 100))
+    label = str(stage or "")
+    applied = _PROJECT_STAGE_PROGRESS.get(label, percent)
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if not job:
+            return
+        job["stage"] = label
+        # 进度只增不减：四阶段回调乱序 / 重发时不会回退，前端轮询看到的进度
+        # 单调收敛到 100。终态（completed / failed）由 _run_project_job_sync
+        # 在 run_project_render 返回后统一回写，这里不提前改 status。
+        job["progress"] = max(int(job.get("progress") or 0), applied)
+        job["updatedAt"] = int(time.time())
+        logs = job.setdefault("logs", [])
+        logs.append({
+            "time": time.strftime("%H:%M:%S"),
+            "stage": label,
+            "message": f"{label} 阶段进度 {percent}%",
+        })
+        if len(logs) > 60:
+            del logs[:-60]
+
+
+def _run_project_job_sync(
+    job_id: str,
+    plan: dict[str, Any],
+    options: dict[str, Any],
+    workdir: Path | None = None,
+) -> None:
+    """后台线程：跑 ``run_project_render`` 并回写 job 状态（与 VibeMotion 渲染互斥）。"""
+    _update_job(job_id, status="queued", message="排队等待渲染资源…")
+    with _RENDER_LOCK:
+        _update_job(job_id, status="running", startedAt=int(time.time()))
+        try:
+            result = run_project_render(
+                job_id,
+                plan,
+                workdir if workdir is not None else PROJECT_RENDER_WORKDIR,
+                progress_cb=lambda stage, progress: _project_progress_cb(
+                    job_id, stage, progress
+                ),
+                options=options,
+            )
+        except RenderError as exc:
+            _fail_project_job(
+                job_id,
+                stage=exc.stage or "渲染",
+                message=exc.message,
+                log_tail=exc.log_tail,
+                code="RENDER_ERROR",
+            )
+            return
+        except VoiceCloneError as exc:
+            code = _voice_error_code(exc)
+            message = _voice_error_message(exc)
+            _status, hint = VOICE_ERROR_HINTS.get(code, (502, ""))
+            _fail_project_job(
+                job_id,
+                stage="配音",
+                message=f"{message}；{hint}" if hint and hint not in message else message,
+                log_tail=str(exc),
+                code=code,
+            )
+            return
+        except Exception as exc:  # pragma: no cover - 兜底
+            _fail_project_job(
+                job_id,
+                stage="渲染",
+                message=f"项目渲染失败：{exc}",
+                log_tail=str(exc),
+                code="INTERNAL",
+            )
+            return
+
+        mp4 = result.get("mp4")
+        _update_job(
+            job_id,
+            status="completed",
+            stage="done",
+            progress=100,
+            message="成片已生成，可直接播放或下载！" if mp4 else "音频与分镜已生成（跳过渲染）",
+            result={
+                "mp4": mp4,
+                "mp4_url": f"/api/outputs/{Path(mp4).name}" if mp4 else None,
+                "mp4Url": f"/api/outputs/{Path(mp4).name}" if mp4 else None,
+                "duration": result.get("duration"),
+                "plan_file": result.get("plan_file"),
+                "voiceover": result.get("voiceover"),
+                "sfx_track": result.get("sfx_track"),
+                "bgm": result.get("bgm"),
+                "sceneTimeline": result.get("sceneTimeline"),
+            },
+            error=None,
+            retriable=False,
+            finishedAt=int(time.time()),
+        )
+        _save_jobs()
+
+
+def _voice_error_message(exc: Any) -> str:
+    """取 VoiceCloneError 面向用户的中文消息（优先 ``message`` 属性）。"""
+    return str(getattr(exc, "message", "") or str(exc) or "声音克隆失败")
+
+
+def _voice_error_code(exc: Any) -> str:
+    """解析 VoiceCloneError 的稳定错误码（任何构造形态都归一到已知错误码）。"""
+    code = getattr(exc, "code", None) or getattr(exc, "error_code", None)
+    if isinstance(code, str) and code in VOICE_ERROR_HINTS:
+        return code
+    # 兼容把消息当第一个参数传入的写法：按提示关键词回推到已知错误码
+    message = _voice_error_message(exc)
+    if any(token in message for token in ("API Key", "API_KEY", "密钥", "Key", "缺少")):
+        return MISSING_API_KEY
+    lowered = message.lower()
+    if any(token in message for token in ("到期", "时间戳", "无效", "鉴权", "未授权")) or (
+        "expired" in lowered or "unauthorized" in lowered
+    ):
+        return AUTH_FAILED
+    # 网络 / 超时类故障统一归到 PROVIDER_ERROR（VOICE_ERROR_HINTS 中的指引
+    # 已明确提示「请检查网络连通性」），保证错误码始终落在已知码集合内。
+    return PROVIDER_ERROR
+
+
+def _fail_project_job(
+    job_id: str,
+    *,
+    stage: str,
+    message: str,
+    log_tail: str,
+    code: str,
+) -> None:
+    """把 job 标成 failed，并带上「阶段 + 日志尾部 + 可重试标记」。"""
+    _update_job(
+        job_id,
+        status="failed",
+        stage="error",
+        error={
+            "code": code,
+            "stage": stage,
+            "message": message,
+            "log_tail": log_tail or "",
+            "logTail": log_tail or "",
+            "retriable": True,
+        },
+        errorCode=code,
+        failedStage=stage,
+        retriable=True,
+        message=f"[{stage}] 失败：{message}",
+        finishedAt=int(time.time()),
+    )
+    _append_job_log(job_id, "error", 0, f"[{stage}] 错误：{message}")
+    _save_jobs()
+
+
+def _validate_plan_payload(plan: Any) -> str | None:
+    """校验渲染入参 plan 的最小结构；通过返回 None，否则返回中文提示。"""
+    if not isinstance(plan, dict):
+        return "plan 必须是 ProjectLaunchPlan 字典"
+    scenes = plan.get("scenes")
+    if not isinstance(scenes, list) or not scenes:
+        return "plan.scenes 必须是非空数组：请先调用 /api/projects/plan 生成分镜"
+    for index, scene in enumerate(scenes):
+        if not isinstance(scene, dict):
+            return f"plan.scenes[{index}] 必须是对象"
+        if not str(scene.get("id") or "").strip():
+            return f"plan.scenes[{index}].id 不能为空"
+        if not isinstance(scene.get("narration"), str):
+            return f"plan.scenes[{index}].narration 必须是字符串"
+        duration = scene.get("durationInFrames")
+        if not isinstance(duration, int) or isinstance(duration, bool) or duration <= 0:
+            return f"plan.scenes[{index}].durationInFrames 必须是正整数"
+    metadata = plan.get("metadata")
+    if not isinstance(metadata, dict):
+        return "plan.metadata 必须是对象（含 fps / width / height / totalFrames）"
+    return None
+
+
+def _validate_render_workdir(raw: Any) -> tuple[Path | None, web.Response | None]:
+    """校验客户端传入的渲染输出目录（严格边界：必须位于 PROJECT_RENDER_WORKDIR 内）。
+
+    返回 ``(workdir, None)``（缺省 / 空串显式返回默认 PROJECT_RENDER_WORKDIR，
+    调用方无需再对 None 兜底）或 ``(None, 422 响应)``；拒绝时走 _project_error
+    结构化错误码，与 handler 内其他校验的错误契约一致。
+    """
+    def _reject() -> web.Response:
+        return _project_error(
+            "INVALID_WORKDIR", "渲染输出目录非法：必须位于允许的目录内", 422
+        )
+
+    try:
+        default_workdir: Path = PROJECT_RENDER_WORKDIR.resolve()
+    except OSError:  # pragma: no cover - 默认目录不可解析的极端情况
+        default_workdir = PROJECT_RENDER_WORKDIR
+    if raw is None:
+        return default_workdir, None
+    if not isinstance(raw, str):
+        return None, _reject()
+    cleaned = raw.strip()
+    if not cleaned:
+        return default_workdir, None
+    try:
+        allowed = PROJECT_RENDER_WORKDIR.resolve()
+        candidate = Path(cleaned)
+        if not candidate.is_absolute():
+            candidate = PROJECT_RENDER_WORKDIR / candidate
+        candidate = candidate.resolve()
+    except (OSError, ValueError):
+        return None, _reject()
+    if candidate != allowed:
+        try:
+            candidate.relative_to(allowed)
+        except ValueError:
+            return None, _reject()
+    return candidate, None
+
+
+def _validate_render_options(
+    options: Any,
+) -> tuple[dict[str, Any] | None, web.Response | None]:
+    """白名单校验渲染 options：仅允许 skipRender / bgm / bgmPath / concurrency。
+
+    返回 ``(规范化后的 options, None)`` 或 ``(None, 422 响应)``。
+    """
+    if options is None:
+        return {"bgm": False}, None
+    if not isinstance(options, dict):
+        return None, _project_error(
+            "INVALID_OPTIONS",
+            "options 必须是对象：仅允许 skipRender / bgm / bgmPath / concurrency",
+            422,
+        )
+    unknown = sorted(set(options) - {"skipRender", "bgm", "bgmPath", "concurrency"})
+    if unknown:
+        return None, _project_error(
+            "INVALID_OPTIONS",
+            "options 含未知字段：" + ", ".join(unknown),
+            422,
+        )
+    normalized: dict[str, Any] = {"bgm": False}
+    for flag in ("skipRender", "bgm"):
+        if flag in options:
+            value = options[flag]
+            if not isinstance(value, bool):
+                return None, _project_error(
+                    "INVALID_OPTIONS", f"options.{flag} 必须是布尔值", 422
+                )
+            normalized[flag] = value
+    if "concurrency" in options:
+        value = options["concurrency"]
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None, _project_error(
+                "INVALID_OPTIONS", "options.concurrency 必须是 1~8 的整数", 422
+            )
+        if value < 1 or value > 8:
+            return None, _project_error(
+                "INVALID_OPTIONS", "options.concurrency 必须是 1~8 的整数", 422
+            )
+        normalized["concurrency"] = value
+    if "bgmPath" in options:
+        value = options["bgmPath"]
+        if not isinstance(value, str) or not value.strip():
+            return None, _project_error(
+                "INVALID_OPTIONS", "options.bgmPath 必须是非空字符串路径", 422
+            )
+        try:
+            target = Path(value)
+            if not target.is_absolute():
+                target = ROOT / target
+            resolved = target.resolve()
+        except (OSError, ValueError):
+            return None, _project_error(
+                "INVALID_OPTIONS", "options.bgmPath 路径非法", 422
+            )
+        inside = False
+        for root in (PROJECTS_DIR.resolve(), TEMPLATES_LIBRARY_DIR.resolve()):
+            try:
+                resolved.relative_to(root)
+            except ValueError:
+                continue
+            inside = True
+            break
+        if not inside:
+            return None, _project_error(
+                "INVALID_OPTIONS", "options.bgmPath 必须位于素材库白名单目录内", 422
+            )
+        normalized["bgmPath"] = str(resolved)
+    return normalized, None
+
+
+async def handle_render_project(request: web.Request) -> web.Response:
+    """POST /api/projects/render：plan → 创建渲染 job（四阶段进度可轮询）。"""
+    try:
+        body = await request.json()
+    except Exception:
+        return _project_error("INVALID_BODY", "请求体必须是 JSON 对象", 422)
+    if not isinstance(body, dict):
+        return _project_error("INVALID_BODY", "请求体必须是 JSON 对象", 422)
+
+    plan = body.get("plan")
+    problem = _validate_plan_payload(plan)
+    if problem:
+        return _project_error("INVALID_PLAN", problem, 422)
+
+    profile_id = body.get("ip_profile_id")
+    if profile_id is not None:
+        _profile, profile_error = _resolve_profile_for_plan(profile_id)
+        if profile_error is not None:
+            return profile_error
+
+    # 先校验 options / workdir，全部通过后才创建 job（避免「先落库后校验」）
+    render_options, options_error = _validate_render_options(body.get("options"))
+    if options_error is not None:
+        return options_error
+
+    workdir, workdir_error = _validate_render_workdir(body.get("workdir"))
+    if workdir_error is not None:
+        return workdir_error
+
+    job = _make_project_job(plan, render_options)
+    job_id = job["id"]
+    with _JOBS_LOCK:
+        _JOBS[job_id] = job
+    _save_jobs()
+
+    future = asyncio.get_running_loop().run_in_executor(
+        None,
+        _run_project_job_sync,
+        job_id,
+        plan,
+        render_options,
+        workdir,
+    )
+    # 保留 Future 引用并挂 done_callback：若 _run_project_job_sync 自身抛出
+    # 未消化异常（理论上已全量 try/except，这里防极端情况），显式落 failed，
+    # 避免 job 永久卡在 running。
+    future.add_done_callback(lambda done: _on_project_job_done(job_id, done))
+    return web.json_response({"job": job, "job_id": job_id}, status=202)
+
+
+def _on_project_job_done(job_id: str, future: Any) -> None:
+    """后台渲染任务结束的兜底：未消化异常落 failed，避免 job 卡死在 running。"""
+    if future.cancelled():
+        _fail_project_job(
+            job_id,
+            stage="渲染",
+            message="项目渲染任务被取消",
+            log_tail="",
+            code="INTERNAL",
+        )
+        return
+    exc = future.exception()
+    if exc is not None:
+        _fail_project_job(
+            job_id,
+            stage="渲染",
+            message=f"项目渲染任务异常退出：{exc}",
+            log_tail=str(exc),
+            code="INTERNAL",
+        )
+
+
+async def handle_project_asset(request: web.Request) -> web.StreamResponse:
+    """GET /api/projects/assets/{asset_id}：安全回读素材（穿越 → 404）。"""
+    asset_id = request.match_info.get("asset_id", "")
+    path = _project_asset_path(asset_id)
+    if path is None or not path.is_file():
+        return _project_error(
+            "ASSET_NOT_FOUND", f"素材不存在或 id 非法：{asset_id!r}", 404
+        )
+    return web.FileResponse(path)
+
+
 @web.middleware
 async def no_cache_ui_middleware(request: web.Request, handler: Any) -> web.StreamResponse:
     response = await handler(request)
@@ -1400,6 +2382,11 @@ def create_app() -> web.Application:
     app.router.add_get("/api/jobs", handle_list_jobs)
     app.router.add_get("/api/jobs/{job_id}", handle_get_job)
     app.router.add_get("/api/outputs/{filename}", handle_output_video)
+    app.router.add_post("/api/projects/analyze", handle_analyze_project)
+    app.router.add_post("/api/projects/assets", handle_upload_project_assets)
+    app.router.add_post("/api/projects/plan", handle_plan_project)
+    app.router.add_post("/api/projects/render", handle_render_project)
+    app.router.add_get("/api/projects/assets/{asset_id:.+}", handle_project_asset)
     app.router.add_static("/static", STATIC_DIR, show_index=False)
     return app
 

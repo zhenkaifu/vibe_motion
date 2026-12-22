@@ -24,6 +24,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import wave
@@ -993,5 +994,1077 @@ class VoiceErrorMappingUnitTest(unittest.TestCase):
         )
 
 
+# ── 项目启动视频 API（T11）测试夹具 ────────────────────────────────────────────
+
+MP4_MAGIC = b"\x00\x00\x00\x18ftypmp42"
+MOV_MAGIC = b"\x00\x00\x00\x14ftypqt  "
+
+
+def _multipart_files(parts: list[tuple[str, str, bytes]]) -> tuple[bytes, str]:
+    """构造多文件 multipart/form-data 请求体（同一字段可重复出现）。"""
+    boundary = "----ProjectsBoundary9Zx1Qk"
+    chunks: list[bytes] = []
+    for field, filename, payload in parts:
+        chunks.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{field}"; filename="{filename}"\r\n'
+                "Content-Type: application/octet-stream\r\n\r\n"
+            ).encode("utf-8")
+        )
+        chunks.append(payload)
+        chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+def _asset_png(size: int = 128) -> bytes:
+    return PNG_MAGIC + b"\x00" * max(0, size - len(PNG_MAGIC))
+
+
+def _fake_success_render(job_id, plan, workdir=None, progress_cb=None, **kwargs):
+    """模拟 project_runner.run_project_render 的成功路径（含四阶段进度）。"""
+    out_dir = Path(workdir) / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    mp4 = out_dir / f"project-ip-{job_id}.mp4"
+    mp4.write_bytes(b"\x00" * 64)
+    for stage, value in (("配音", 0.1), ("音效", 0.35), ("渲染", 0.6), ("封包", 0.95), ("done", 1.0)):
+        if progress_cb is not None:
+            progress_cb(stage, value)
+    return {
+        "mp4": str(mp4),
+        "duration": 12.5,
+        "plan_file": str(Path(workdir) / "public" / "project_plan.json"),
+        "voiceover": str(Path(workdir) / "public" / "voiceover.wav"),
+        "sfx_track": str(Path(workdir) / "public" / "sfx_track.wav"),
+        "bgm": None,
+        "sceneTimeline": [{"sceneId": "s1", "startFrame": 0}],
+    }
+
+
+class ProjectHarness(ServerHarness):
+    """项目接口测试夹具：素材根与渲染 workdir 都指向临时目录。"""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.projects_root = Path(self._tmpdir.name) / "projects"
+        self.projects_root.mkdir(parents=True, exist_ok=True)
+        self.render_workdir = Path(self._tmpdir.name) / "remotion"
+        self.render_workdir.mkdir(parents=True, exist_ok=True)
+        self._orig_projects_dir = web_server.PROJECTS_DIR
+        self._orig_render_workdir = web_server.PROJECT_RENDER_WORKDIR
+        web_server.PROJECTS_DIR = self.projects_root
+        web_server.PROJECT_RENDER_WORKDIR = self.render_workdir
+
+        self.repo_dir = Path(self._tmpdir.name) / "demo-repo"
+        (self.repo_dir / "src").mkdir(parents=True, exist_ok=True)
+        (self.repo_dir / "README.md").write_text(
+            "# Demo Repo\n\n一个用于验证仓库分析的演示项目。\n", encoding="utf-8"
+        )
+        (self.repo_dir / "requirements.txt").write_text(
+            "fastapi==0.110.0\naiohttp\n", encoding="utf-8"
+        )
+        (self.repo_dir / "src" / "main.py").write_text(
+            "def main():\n    return 'hello'\n\n\nif __name__ == '__main__':\n    main()\n",
+            encoding="utf-8",
+        )
+
+    async def asyncTearDown(self) -> None:
+        web_server.PROJECTS_DIR = self._orig_projects_dir
+        web_server.PROJECT_RENDER_WORKDIR = self._orig_render_workdir
+        await super().asyncTearDown()
+
+    # ------------------------------------------------------------------ #
+    async def _analyze(self) -> dict:
+        resp = await self.client.post("/api/projects/analyze", json={"path": str(self.repo_dir)})
+        body = await resp.json()
+        self.assertEqual(resp.status, 200, body)
+        return body["brief"]
+
+    async def _upload_assets(self, files: list[tuple[str, bytes]]):
+        body, content_type = _multipart_files([("files", name, data) for name, data in files])
+        return await self.client.post(
+            "/api/projects/assets", data=body, headers={"Content-Type": content_type}
+        )
+
+    async def _plan(self, **overrides: object) -> dict:
+        brief = await self._analyze()
+        payload = {
+            "brief": brief,
+            "asset_ids": [],
+            "ip_profile_id": (await self._create_profile())["id"],
+            "options": {"aspect_ratio": "9:16", "duration": 30, "voice_provider": "edge_tts"},
+        }
+        payload.update(overrides)
+        resp = await self.client.post("/api/projects/plan", json=payload)
+        body = await resp.json()
+        self.assertEqual(resp.status, 200, body)
+        return body["plan"]
+
+    async def _wait_job(self, job_id: str, timeout: float = 10.0) -> dict:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            resp = await self.client.get(f"/api/jobs/{job_id}")
+            self.assertEqual(resp.status, 200)
+            job = (await resp.json())["job"]
+            if job.get("status") in {"completed", "failed"}:
+                return job
+            await asyncio.sleep(0.02)
+        self.fail(f"等待 job {job_id} 超时")
+
+
+class ProjectAnalyzeTest(ProjectHarness):
+    """POST /api/projects/analyze 的正常与异常分支。"""
+
+    async def test_analyze_valid_repo_returns_brief(self) -> None:
+        brief = await self._analyze()
+        self.assertTrue(brief["name"])
+        self.assertTrue(brief["tagline"])
+        self.assertTrue(brief["tech_stack"])
+        self.assertEqual(Path(brief["root"]).name, self.repo_dir.name)
+        self.assertTrue(brief["directory_tree"])
+        self.assertTrue(brief["stats"]["has_readme"])
+
+    async def test_analyze_missing_path_returns_422_with_chinese_diagnosis(self) -> None:
+        resp = await self.client.post(
+            "/api/projects/analyze", json={"path": str(self.repo_dir / "not-exist")}
+        )
+        self.assertEqual(resp.status, 422)
+        body = await resp.json()
+        self.assertEqual(body["error"], "PATH_NOT_FOUND")
+        self.assertTrue(body["message"])
+        self.assertTrue(any("\u4e00" <= ch <= "\u9fff" for ch in body["message"]), body)
+
+    async def test_analyze_file_path_returns_422(self) -> None:
+        resp = await self.client.post(
+            "/api/projects/analyze", json={"path": str(self.repo_dir / "README.md")}
+        )
+        self.assertEqual(resp.status, 422)
+        self.assertEqual((await resp.json())["error"], "NOT_A_DIRECTORY")
+
+    async def test_analyze_traversal_and_empty_path_rejected(self) -> None:
+        resp = await self.client.post(
+            "/api/projects/analyze", json={"path": f"{self.repo_dir}/../../etc"}
+        )
+        self.assertEqual(resp.status, 422)
+        self.assertEqual((await resp.json())["error"], "PATH_TRAVERSAL")
+
+        resp = await self.client.post("/api/projects/analyze", json={"path": "   "})
+        self.assertEqual(resp.status, 422)
+        self.assertEqual((await resp.json())["error"], "INVALID_PATH")
+
+    async def test_analyze_unc_double_slash_path_rejected(self) -> None:
+        # UNC 前缀（//host/share）在入口就判为穿越，不依赖 repo_analyzer 兜底
+        for raw in ("//etc/passwd", "\\\\server\\share", "//"):
+            resp = await self.client.post("/api/projects/analyze", json={"path": raw})
+            self.assertEqual(resp.status, 422, f"{raw} → {resp.status}")
+            self.assertEqual((await resp.json())["error"], "PATH_TRAVERSAL", raw)
+
+    async def test_analyze_non_json_body_rejected(self) -> None:
+        resp = await self.client.post(
+            "/api/projects/analyze",
+            data="not-json",
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(resp.status, 422)
+        body = await resp.json()
+        self.assertEqual(body["error"], "INVALID_BODY")
+        self.assertTrue(body["message"])
+
+    async def test_analyze_unexpected_error_maps_to_internal(self) -> None:
+        def boom(_path: str):
+            raise RuntimeError("disk on fire")
+
+        with mock.patch.object(web_server, "analyze_repo", side_effect=boom):
+            resp = await self.client.post(
+                "/api/projects/analyze", json={"path": str(self.repo_dir)}
+            )
+        self.assertEqual(resp.status, 500)
+        body = await resp.json()
+        self.assertEqual(body["error"], "INTERNAL")
+        self.assertIn("disk on fire", body["message"])
+
+
+class ProjectAssetsTest(ProjectHarness):
+    """POST /api/projects/assets 与 GET /api/projects/assets/{asset_id}。"""
+
+    async def test_upload_mixed_image_and_video(self) -> None:
+        resp = await self._upload_assets([
+            ("shot.png", _asset_png()),
+            ("demo.mp4", MP4_MAGIC + b"\x00" * 64),
+            ("clip.mov", MOV_MAGIC + b"\x00" * 64),
+        ])
+        self.assertEqual(resp.status, 200, await resp.text())
+        body = await resp.json()
+        assets = body["assets"]
+        self.assertEqual([item["filename"] for item in assets],
+                         ["shot.png", "demo.mp4", "clip.mov"])
+        self.assertEqual(assets[0]["kind"], "image")
+        self.assertEqual(assets[1]["kind"], "video")
+        session = body["session"]
+        for item in assets:
+            self.assertEqual(item["url"], f"/api/projects/assets/{item['asset_id']}")
+            # asset_id 形如 "{会话目录}/{文件名}"，落盘位置为 projects/{会话}/assets/{文件}
+            session_id, filename = item["asset_id"].split("/")
+            self.assertEqual(session_id, session)
+            self.assertTrue(
+                (self.projects_root / session / "assets" / filename).is_file()
+            )
+            self.assertTrue(
+                web_server._project_asset_path(item["asset_id"]).is_file()
+            )
+        self.assertEqual(body["asset_ids"], [item["asset_id"] for item in assets])
+        self.assertEqual(len(set(body["asset_ids"])), 3)
+
+    async def test_upload_zero_files_returns_empty_list(self) -> None:
+        resp = await self._upload_assets([])
+        self.assertEqual(resp.status, 200)
+        body = await resp.json()
+        self.assertEqual(body["assets"], [])
+        self.assertEqual(body["asset_ids"], [])
+
+    async def test_upload_more_than_five_assets_returns_422(self) -> None:
+        files = [(f"shot{index}.png", _asset_png()) for index in range(6)]
+        resp = await self._upload_assets(files)
+        self.assertEqual(resp.status, 422)
+        body = await resp.json()
+        self.assertEqual(body["error"], "TOO_MANY_ASSETS")
+        self.assertIn("5", body["message"])
+        # 超限请求不得把任何素材落盘
+        self.assertEqual(list(self.projects_root.glob("**/assets/*")), [])
+
+    async def test_upload_forged_extension_returns_422(self) -> None:
+        # 内容为 MP4，扩展名却是 PNG：类型不符必须显式拒绝
+        resp = await self._upload_assets([("shot.png", MP4_MAGIC + b"\x00" * 32)])
+        self.assertEqual(resp.status, 422)
+        body = await resp.json()
+        self.assertEqual(body["error"], "INVALID_ASSET")
+        self.assertTrue(body["message"])
+
+        # 扩展名不在白名单（如 .txt）同样拒绝
+        resp = await self._upload_assets([("notes.txt", b"hello world")])
+        self.assertEqual(resp.status, 422)
+        self.assertEqual((await resp.json())["error"], "INVALID_ASSET")
+
+        # 伪装的 exe 改名成 .png
+        resp = await self._upload_assets([("evil.png", b"MZ\x90\x00\x03\x00\x00\x00")])
+        self.assertEqual(resp.status, 422)
+        self.assertEqual((await resp.json())["error"], "INVALID_ASSET")
+        self.assertEqual(list(self.projects_root.glob("**/assets/*")), [])
+
+    async def test_upload_empty_and_oversize_payloads_rejected(self) -> None:
+        resp = await self._upload_assets([("empty.png", b"")])
+        self.assertEqual(resp.status, 422)
+        self.assertIn("为空", (await resp.json())["message"])
+
+        oversize = PNG_MAGIC + b"\x00" * web_server.PROJECT_ASSET_MAX_BYTES
+        resp = await self._upload_assets([("huge.png", oversize)])
+        self.assertEqual(resp.status, 422)
+        body = await resp.json()
+        self.assertEqual(body["error"], "INVALID_ASSET")
+        self.assertIn("20MB", body["message"])
+        self.assertEqual(list(self.projects_root.glob("**/assets/*")), [])
+
+    async def test_upload_traversal_filename_rejected(self) -> None:
+        resp = await self._upload_assets([("../../evil.png", _asset_png())])
+        self.assertEqual(resp.status, 422)
+        body = await resp.json()
+        self.assertEqual(body["error"], "INVALID_ASSET")
+        self.assertIn("路径穿越", body["message"])
+
+    async def test_upload_sensitive_filename_rejected(self) -> None:
+        resp = await self._upload_assets([("id_rsa.png", _asset_png())])
+        self.assertEqual(resp.status, 422)
+        self.assertEqual((await resp.json())["error"], "INVALID_ASSET")
+
+    async def test_upload_duplicate_names_are_deduped(self) -> None:
+        resp = await self._upload_assets([
+            ("shot.png", _asset_png(64)),
+            ("shot.png", _asset_png(96)),
+        ])
+        self.assertEqual(resp.status, 200, await resp.text())
+        body = await resp.json()
+        names = [item["asset_id"].split("/")[-1] for item in body["assets"]]
+        self.assertEqual(names[0], "shot.png")
+        self.assertEqual(names[1], "shot-2.png")
+        self.assertEqual(len(set(body["asset_ids"])), 2)
+
+    async def test_upload_duplicate_multi_dot_names_keep_extension(self) -> None:
+        # shot.v2.png 必须去重成 shot.v2-2.png（按最后一个点切分），
+        # 否则扩展名漂移会让 _project_asset_path 的白名单校验失效、素材无法回读
+        resp = await self._upload_assets([
+            ("shot.v2.png", _asset_png(64)),
+            ("shot.v2.png", _asset_png(96)),
+        ])
+        self.assertEqual(resp.status, 200, await resp.text())
+        body = await resp.json()
+        names = [item["asset_id"].split("/")[-1] for item in body["assets"]]
+        self.assertEqual(names, ["shot.v2.png", "shot.v2-2.png"])
+        for asset_id in body["asset_ids"]:
+            # 落盘名与 _project_asset_path 的 basename+扩展名白名单校验必须一致
+            self.assertTrue(Path(asset_id.split("/")[-1]).suffix == ".png", asset_id)
+            self.assertIsNotNone(web_server._project_asset_path(asset_id), asset_id)
+        # 去重后的素材可正常回读
+        second = body["assets"][1]
+        readback = await self.client.get(f"/api/projects/assets/{second['asset_id']}")
+        self.assertEqual(readback.status, 200)
+        self.assertEqual(await readback.read(), _asset_png(96))
+
+    async def test_upload_non_multipart_body_rejected(self) -> None:
+        resp = await self.client.post("/api/projects/assets", json={"files": []})
+        self.assertEqual(resp.status, 422)
+        body = await resp.json()
+        self.assertEqual(body["error"], "INVALID_ASSET")
+        self.assertTrue(body["message"])
+
+    async def test_asset_readback_roundtrip(self) -> None:
+        payload = _asset_png(256)
+        resp = await self._upload_assets([("shot.png", payload)])
+        asset_id = (await resp.json())["assets"][0]["asset_id"]
+
+        resp = await self.client.get(f"/api/projects/assets/{asset_id}")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(await resp.read(), payload)
+        self.assertIn("image/png", resp.headers.get("Content-Type", ""))
+
+    async def test_asset_readback_traversal_returns_404(self) -> None:
+        await self._upload_assets([("shot.png", _asset_png())])
+        for path in (
+            "/api/projects/assets/..%2F..%2Fetc%2Fpasswd.png",
+            "/api/projects/assets/p-xxx%2F..%2F..%2Fshot.png",
+            "/api/projects/assets/shot.png",
+            "/api/projects/assets/p-xxx%2Fshot.png",
+            "/api/projects/assets/..%2Fshot.png",
+            "/api/projects/assets/..%2Fx",
+        ):
+            resp = await self.client.get(path)
+            self.assertEqual(resp.status, 404, f"{path} → {resp.status}")
+            body = await resp.json()
+            self.assertEqual(body["error"], "ASSET_NOT_FOUND")
+            self.assertTrue(body["message"])
+
+    async def test_asset_path_helper_rejects_dirty_ids(self) -> None:
+        helper = web_server._project_asset_path
+        self.assertIsNone(helper(""))
+        self.assertIsNone(helper("../../etc/passwd.png"))
+        self.assertIsNone(helper("p-1/../../evil.png"))
+        self.assertIsNone(helper("/abs/path/shot.png"))
+        self.assertIsNone(helper("C:\\tmp\\shot.png"))
+        self.assertIsNone(helper("p-1/.hidden.png"))
+        self.assertIsNone(helper("p-1/shot.txt"))
+        self.assertIsNone(helper("a/b/shot.png"))
+        self.assertIsNone(helper(None))
+        # 会话目录段必须收敛到 _new_project_dir() 的 "p-" 前缀
+        self.assertIsNone(helper("sess/shot.png"))
+        self.assertIsNone(helper("P-1/shot.png"))
+        self.assertIsNone(helper("p/shot.png"))
+        self.assertIsNotNone(helper("p-1/shot.png"))
+
+
+class ProjectPlanTest(ProjectHarness):
+    """POST /api/projects/plan：整片编排 + 单幕重生成。"""
+
+    async def test_plan_returns_five_scenes_and_binds_asset(self) -> None:
+        uploaded = await self._upload_assets([("shot.png", _asset_png())])
+        asset_id = (await uploaded.json())["assets"][0]["asset_id"]
+
+        plan = await self._plan(asset_ids=[asset_id])
+        self.assertEqual(len(plan["scenes"]), 5)
+        self.assertEqual(
+            [scene["kind"] for scene in plan["scenes"]],
+            ["hook", "code_demo", "architecture", "ui_showcase", "ip_outro"],
+        )
+        ui = next(scene for scene in plan["scenes"] if scene["kind"] == "ui_showcase")
+        self.assertEqual(ui["payload"]["asset"], f"/api/projects/assets/{asset_id}")
+        self.assertEqual(plan["metadata"]["aspectRatio"], "9:16")
+        self.assertEqual(plan["metadata"]["durationSeconds"], 30)
+
+    async def test_plan_skips_video_assets_for_ui_showcase(self) -> None:
+        uploaded = await self._upload_assets([("demo.mp4", MP4_MAGIC + b"\x00" * 32)])
+        asset_id = (await uploaded.json())["assets"][0]["asset_id"]
+        plan = await self._plan(asset_ids=[asset_id])
+        ui = next(scene for scene in plan["scenes"] if scene["kind"] == "ui_showcase")
+        # 录屏不上屏：没有截图素材时保持 None，由渲染层走占位分支
+        self.assertIsNone(ui["payload"]["asset"])
+
+    async def test_plan_missing_profile_returns_404(self) -> None:
+        brief = await self._analyze()
+        resp = await self.client.post(
+            "/api/projects/plan",
+            json={"brief": brief, "asset_ids": [], "ip_profile_id": "nonexistent-id"},
+        )
+        self.assertEqual(resp.status, 404)
+        body = await resp.json()
+        self.assertEqual(body["error"], "PROFILE_NOT_FOUND")
+        self.assertTrue(body["message"])
+
+    async def test_plan_without_profile_id_returns_404(self) -> None:
+        brief = await self._analyze()
+        resp = await self.client.post("/api/projects/plan", json={"brief": brief})
+        self.assertEqual(resp.status, 404)
+        self.assertEqual((await resp.json())["error"], "PROFILE_NOT_FOUND")
+
+    async def test_plan_empty_brief_returns_422(self) -> None:
+        profile_id = (await self._create_profile())["id"]
+        resp = await self.client.post(
+            "/api/projects/plan", json={"brief": {}, "ip_profile_id": profile_id}
+        )
+        self.assertEqual(resp.status, 422)
+        self.assertEqual((await resp.json())["error"], "INVALID_BRIEF")
+
+    async def test_plan_unknown_asset_id_returns_422(self) -> None:
+        brief = await self._analyze()
+        profile_id = (await self._create_profile())["id"]
+        resp = await self.client.post(
+            "/api/projects/plan",
+            json={
+                "brief": brief,
+                "asset_ids": ["p-ghost/missing.png"],
+                "ip_profile_id": profile_id,
+            },
+        )
+        self.assertEqual(resp.status, 422)
+        body = await resp.json()
+        self.assertEqual(body["error"], "ASSET_NOT_FOUND")
+        self.assertIn("p-ghost/missing.png", body["message"])
+
+    async def test_plan_too_many_asset_ids_returns_422(self) -> None:
+        brief = await self._analyze()
+        profile_id = (await self._create_profile())["id"]
+        resp = await self.client.post(
+            "/api/projects/plan",
+            json={
+                "brief": brief,
+                "asset_ids": [f"p-1/shot{index}.png" for index in range(6)],
+                "ip_profile_id": profile_id,
+            },
+        )
+        self.assertEqual(resp.status, 422)
+        self.assertEqual((await resp.json())["error"], "TOO_MANY_ASSETS")
+
+    async def test_plan_non_list_asset_ids_returns_422(self) -> None:
+        brief = await self._analyze()
+        profile_id = (await self._create_profile())["id"]
+        resp = await self.client.post(
+            "/api/projects/plan",
+            json={"brief": brief, "asset_ids": "shot.png", "ip_profile_id": profile_id},
+        )
+        self.assertEqual(resp.status, 422)
+        self.assertEqual((await resp.json())["error"], "INVALID_ASSET")
+
+    async def test_plan_non_dict_options_returns_422(self) -> None:
+        brief = await self._analyze()
+        profile_id = (await self._create_profile())["id"]
+        resp = await self.client.post(
+            "/api/projects/plan",
+            json={"brief": brief, "ip_profile_id": profile_id, "options": ["9:16"]},
+        )
+        self.assertEqual(resp.status, 422)
+        self.assertEqual((await resp.json())["error"], "INVALID_OPTIONS")
+
+    async def test_single_scene_patch_only_changes_narration(self) -> None:
+        plan = await self._plan()
+        before = json.loads(json.dumps(plan))
+        target_id = "s2"
+        new_narration = "这一句旁白被单幕重生成替换掉了"
+
+        resp = await self.client.post(
+            "/api/projects/plan",
+            json={"plan": plan, "scene_id": target_id, "patch": {"narration": new_narration}},
+        )
+        self.assertEqual(resp.status, 200, await resp.text())
+        body = await resp.json()
+        rebuilt = body["plan"]
+        self.assertEqual(body["scene_id"], target_id)
+
+        original_map = {item["id"]: item for item in before["scenes"]}
+        changed = [
+            scene["id"]
+            for scene in rebuilt["scenes"]
+            if scene["narration"] != original_map[scene["id"]]["narration"]
+        ]
+        self.assertEqual(changed, [target_id])
+
+        target = next(scene for scene in rebuilt["scenes"] if scene["id"] == target_id)
+        original = original_map[target_id]
+        self.assertEqual(target["narration"], new_narration)
+        # 帧布局与事件必须逐字段保持不变
+        self.assertEqual(target["startFrame"], original["startFrame"])
+        self.assertEqual(target["durationInFrames"], original["durationInFrames"])
+        self.assertEqual(target["events"], original["events"])
+        self.assertEqual(
+            [s["durationInFrames"] for s in rebuilt["scenes"]],
+            [s["durationInFrames"] for s in before["scenes"]],
+        )
+        self.assertEqual(
+            [s["startFrame"] for s in rebuilt["scenes"]],
+            [s["startFrame"] for s in before["scenes"]],
+        )
+        # 入参 plan 不被原地修改
+        self.assertEqual(
+            next(s["narration"] for s in plan["scenes"] if s["id"] == target_id),
+            original["narration"],
+        )
+        # 快照字段可供前端校对时间轴
+        self.assertEqual(body["scene"]["startFrame"], original["startFrame"])
+        self.assertEqual(body["scene"]["id"], target_id)
+
+    async def test_single_scene_patch_unknown_scene_returns_422(self) -> None:
+        plan = await self._plan()
+        resp = await self.client.post(
+            "/api/projects/plan",
+            json={"plan": plan, "scene_id": "s99", "patch": {"narration": "x"}},
+        )
+        self.assertEqual(resp.status, 422)
+        body = await resp.json()
+        self.assertEqual(body["error"], "INVALID_PATCH")
+        self.assertIn("s99", body["message"])
+
+    async def test_single_scene_patch_rejects_unknown_field_and_bad_types(self) -> None:
+        plan = await self._plan()
+        for patch in ({"durationInFrames": 999}, {"narration": "x", "whatever": 1}):
+            resp = await self.client.post(
+                "/api/projects/plan",
+                json={"plan": plan, "scene_id": "s1", "patch": patch},
+            )
+            self.assertEqual(resp.status, 422, patch)
+            body = await resp.json()
+            self.assertEqual(body["error"], "INVALID_PATCH")
+            # 帧布局字段不可经 patch 篡改，且错误提示是中文
+            bad_key = next(iter(patch))
+            self.assertIn(bad_key, body["message"], body)
+            self.assertTrue(
+                any("\u4e00" <= ch <= "\u9fff" for ch in body["message"]), body
+            )
+
+        resp = await self.client.post(
+            "/api/projects/plan",
+            json={"plan": plan, "scene_id": "s1", "patch": ["not", "a", "dict"]},
+        )
+        self.assertEqual(resp.status, 422)
+        self.assertEqual((await resp.json())["error"], "INVALID_PATCH")
+
+        resp = await self.client.post(
+            "/api/projects/plan",
+            json={"scene_id": "s1", "patch": {"narration": "x"}},
+        )
+        self.assertEqual(resp.status, 422)
+        self.assertEqual((await resp.json())["error"], "INVALID_BODY")
+
+    async def test_single_scene_code_snippet_patch_is_validated(self) -> None:
+        plan = await self._plan()
+        code_scene = next(scene for scene in plan["scenes"] if scene["kind"] == "code_demo")
+        scene_id = code_scene["id"]
+
+        resp = await self.client.post(
+            "/api/projects/plan",
+            json={
+                "plan": plan,
+                "scene_id": scene_id,
+                "patch": {"code_snippet": {"index": 0, "language": "python"}},
+            },
+        )
+        self.assertEqual(resp.status, 200, await resp.text())
+        rebuilt = (await resp.json())["plan"]
+        patched = next(scene for scene in rebuilt["scenes"] if scene["id"] == scene_id)
+        self.assertEqual(patched["payload"]["code_snippet"]["language"], "python")
+        self.assertEqual(patched["durationInFrames"], code_scene["durationInFrames"])
+
+        # 越界索引必须显式 422，绝不静默保留旧值
+        resp = await self.client.post(
+            "/api/projects/plan",
+            json={"plan": plan, "scene_id": scene_id, "patch": {"code_snippet": {"index": 99}}},
+        )
+        self.assertEqual(resp.status, 422)
+        self.assertEqual((await resp.json())["error"], "INVALID_PATCH")
+
+    async def test_single_scene_regen_rejects_unknown_profile(self) -> None:
+        plan = await self._plan()
+        resp = await self.client.post(
+            "/api/projects/plan",
+            json={
+                "plan": plan,
+                "scene_id": "s1",
+                "patch": {"narration": "x"},
+                "ip_profile_id": "nonexistent-id",
+            },
+        )
+        self.assertEqual(resp.status, 404)
+        body = await resp.json()
+        self.assertEqual(body["error"], "PROFILE_NOT_FOUND")
+
+    async def test_single_scene_regen_rejects_injected_assets(self) -> None:
+        uploaded = await self._upload_assets([("shot.png", _asset_png())])
+        asset_id = (await uploaded.json())["assets"][0]["asset_id"]
+        plan = await self._plan(asset_ids=[asset_id])
+
+        ui = next(scene for scene in plan["scenes"] if scene["kind"] == "ui_showcase")
+        original_asset = ui["payload"]["asset"]
+        self.assertEqual(original_asset, f"/api/projects/assets/{asset_id}")
+
+        injected = ["https://evil.example/x.png", "../.env", "/etc/passwd", "p-1/../../etc"]
+        for dirty in injected:
+            polluted = json.loads(json.dumps(plan))
+            target = next(
+                scene for scene in polluted["scenes"] if scene["kind"] == "ui_showcase"
+            )
+            target["payload"]["asset"] = dirty
+            resp = await self.client.post(
+                "/api/projects/plan",
+                json={"plan": polluted, "scene_id": "s1", "patch": {"narration": "x"}},
+            )
+            self.assertEqual(resp.status, 422, dirty)
+            body = await resp.json()
+            self.assertEqual(body["error"], "INVALID_ASSET", dirty)
+            self.assertIn("回读 url", body["message"])
+
+        # 引用已删除（不存在）的素材同样 422，绝不静默放行
+        stale = json.loads(json.dumps(plan))
+        target = next(scene for scene in stale["scenes"] if scene["kind"] == "ui_showcase")
+        target["payload"]["asset"] = "/api/projects/assets/p-ghost/gone.png"
+        resp = await self.client.post(
+            "/api/projects/plan",
+            json={"plan": stale, "scene_id": "s1", "patch": {"narration": "x"}},
+        )
+        self.assertEqual(resp.status, 422)
+        self.assertEqual((await resp.json())["error"], "ASSET_NOT_FOUND")
+
+        # 合法素材引用 + 合法 patch 照常 200（回归保护）
+        resp = await self.client.post(
+            "/api/projects/plan",
+            json={"plan": plan, "scene_id": "s1", "patch": {"narration": "x"}},
+        )
+        self.assertEqual(resp.status, 200, await resp.text())
+        rebuilt = (await resp.json())["plan"]
+        ui_after = next(
+            scene for scene in rebuilt["scenes"] if scene["kind"] == "ui_showcase"
+        )
+        self.assertEqual(ui_after["payload"]["asset"], original_asset)
+
+
+class ProjectRenderTest(ProjectHarness):
+    """POST /api/projects/render：成功路径、失败映射与并发互斥。"""
+
+    async def test_render_rejects_invalid_plan(self) -> None:
+        for payload in (
+            {},
+            {"plan": "not-a-dict"},
+            {"plan": {"scenes": [], "metadata": {}}},
+            {"plan": {"scenes": [{"id": "s1"}], "metadata": {}}},
+            {
+                "plan": {
+                    "scenes": [{"id": "s1", "narration": "x", "durationInFrames": "12"}],
+                    "metadata": {},
+                }
+            },
+            {"plan": {"scenes": [{"id": "s1", "narration": "x", "durationInFrames": 12}]}},
+            {"plan": {"scenes": [{"id": "", "narration": "x", "durationInFrames": 12}],
+                      "metadata": {}}},
+            {"plan": {"scenes": [{"id": "s1", "narration": 3, "durationInFrames": 12}],
+                      "metadata": {}}},
+        ):
+            resp = await self.client.post("/api/projects/render", json=payload)
+            self.assertEqual(resp.status, 422, payload)
+            body = await resp.json()
+            self.assertEqual(body["error"], "INVALID_PLAN")
+            self.assertTrue(body["message"])
+
+    async def test_render_unknown_profile_returns_404(self) -> None:
+        plan = await self._plan()
+        resp = await self.client.post(
+            "/api/projects/render", json={"plan": plan, "ip_profile_id": "ghost"}
+        )
+        self.assertEqual(resp.status, 404)
+        self.assertEqual((await resp.json())["error"], "PROFILE_NOT_FOUND")
+
+    async def test_render_non_dict_options_returns_422(self) -> None:
+        plan = await self._plan()
+        resp = await self.client.post(
+            "/api/projects/render", json={"plan": plan, "options": "bgm=true"}
+        )
+        self.assertEqual(resp.status, 422)
+        self.assertEqual((await resp.json())["error"], "INVALID_OPTIONS")
+
+    async def test_render_rejects_out_of_bounds_workdir(self) -> None:
+        plan = await self._plan()
+        for workdir in ("/tmp", "../..", "../../etc", "/etc/passwd", "..", 123, ["/tmp"]):
+            resp = await self.client.post(
+                "/api/projects/render", json={"plan": plan, "workdir": workdir}
+            )
+            self.assertEqual(resp.status, 422, f"workdir={workdir!r} → {resp.status}")
+            # 与其他校验一致走 _project_error 结构化错误码，前端可按错误码判定
+            body = await resp.json()
+            self.assertEqual(body["error"], "INVALID_WORKDIR")
+            self.assertIn("渲染输出目录非法", body["message"])
+
+    async def test_render_accepts_subdir_of_render_workdir(self) -> None:
+        plan = await self._plan()
+        subdir = self.render_workdir / "nested"
+        subdir.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(web_server, "run_project_render", _fake_success_render):
+            resp = await self.client.post(
+                "/api/projects/render",
+                json={"plan": plan, "workdir": str(subdir), "options": {"skipRender": True}},
+            )
+            self.assertEqual(resp.status, 202, await resp.text())
+            body = await resp.json()
+            job = await self._wait_job(body["job_id"])
+        self.assertEqual(job["status"], "completed", job)
+
+    async def test_render_rejects_bad_option_types(self) -> None:
+        plan = await self._plan()
+        bad_options = (
+            {"concurrency": "3"},
+            {"concurrency": 0},
+            {"concurrency": -1},
+            {"concurrency": True},
+            {"concurrency": 3.5},
+            {"concurrency": 9},
+            {"skipRender": "true"},
+            {"bgm": "yes"},
+            {"bgm": 1},
+            {"bgmPath": ""},
+            {"bgmPath": 42},
+            {"unknownField": 1},
+            {"bgmId": "x"},
+        )
+        for options in bad_options:
+            resp = await self.client.post(
+                "/api/projects/render", json={"plan": plan, "options": options}
+            )
+            self.assertEqual(resp.status, 422, f"options={options!r} → {resp.status}")
+            body = await resp.json()
+            self.assertEqual(body["error"], "INVALID_OPTIONS")
+            self.assertTrue(body["message"])
+
+    async def test_render_rejects_bgm_path_outside_whitelist(self) -> None:
+        plan = await self._plan()
+        for bgm_path in ("/etc/passwd", "/etc/passwd.mp3", "../../etc/passwd", str(Path.home())):
+            resp = await self.client.post(
+                "/api/projects/render", json={"plan": plan, "options": {"bgmPath": bgm_path}}
+            )
+            self.assertEqual(resp.status, 422, f"bgmPath={bgm_path!r} → {resp.status}")
+            body = await resp.json()
+            self.assertEqual(body["error"], "INVALID_OPTIONS")
+
+    async def test_render_accepts_bgm_path_inside_projects_dir(self) -> None:
+        plan = await self._plan()
+        bgm_file = self.projects_root / "bgm.mp3"
+        bgm_file.write_bytes(b"ID3fake")
+        with mock.patch.object(web_server, "run_project_render", _fake_success_render):
+            resp = await self.client.post(
+                "/api/projects/render",
+                json={
+                    "plan": plan,
+                    "options": {"bgmPath": str(bgm_file), "skipRender": True},
+                },
+            )
+            self.assertEqual(resp.status, 202, await resp.text())
+            body = await resp.json()
+            job = await self._wait_job(body["job_id"])
+        self.assertEqual(job["status"], "completed", job)
+        self.assertTrue(job["options"]["skipRender"])
+        self.assertEqual(job["options"]["bgmPath"], str(bgm_file.resolve()))
+
+    async def test_invalid_options_does_not_create_job(self) -> None:
+        plan = await self._plan()
+        before = len(web_server._JOBS)
+        jobs_file_before = (
+            web_server.JOBS_FILE.read_text(encoding="utf-8")
+            if web_server.JOBS_FILE.exists()
+            else ""
+        )
+        for payload in (
+            {"plan": plan, "options": {"concurrency": "3"}},
+            {"plan": plan, "options": {"bgmPath": "/etc/passwd"}},
+            {"plan": plan, "workdir": "/tmp"},
+            {"plan": plan, "workdir": "../.."},
+        ):
+            resp = await self.client.post("/api/projects/render", json=payload)
+            self.assertEqual(resp.status, 422, payload)
+        self.assertEqual(len(web_server._JOBS), before)
+        jobs_file_after = (
+            web_server.JOBS_FILE.read_text(encoding="utf-8")
+            if web_server.JOBS_FILE.exists()
+            else ""
+        )
+        self.assertEqual(jobs_file_after, jobs_file_before)
+
+    async def test_render_success_reports_four_stage_progress(self) -> None:
+        plan = await self._plan()
+        stages: list[str] = []
+        original_cb = web_server._project_progress_cb
+
+        def tracking_cb(job_id: str, stage: str, progress: float) -> None:
+            stages.append(stage)
+            original_cb(job_id, stage, progress)
+
+        with mock.patch.object(web_server, "run_project_render", _fake_success_render), \
+                mock.patch.object(web_server, "_project_progress_cb", tracking_cb):
+            resp = await self.client.post(
+                "/api/projects/render",
+                json={"plan": plan, "options": {"bgm": True}},
+            )
+            self.assertEqual(resp.status, 202)
+            body = await resp.json()
+            job_id = body["job"]["id"]
+            self.assertEqual(body["job_id"], job_id)
+            job = await self._wait_job(job_id)
+
+        self.assertEqual(stages, ["配音", "音效", "渲染", "封包", "done"])
+        self.assertEqual(job["status"], "completed", job)
+        self.assertEqual(job["progress"], 100)
+        self.assertEqual(job["stage"], "done")
+        self.assertEqual(job["result"]["mp4_url"], f"/api/outputs/project-ip-{job_id}.mp4")
+        self.assertEqual(job["result"]["duration"], 12.5)
+        self.assertIsNone(job["error"])
+        self.assertFalse(job["retriable"])
+        # 阶段日志按四阶段顺序落库，前端轮询可直接展示
+        messages = [entry["message"] for entry in job["logs"]]
+        self.assertTrue(any("配音" in item for item in messages), messages)
+        self.assertTrue(any("封包" in item for item in messages), messages)
+        # 渲染选项透传给 runner（bgm 开关）
+        self.assertTrue(job["options"]["bgm"])
+
+    async def test_render_error_marks_job_failed_with_log_tail(self) -> None:
+        plan = await self._plan()
+
+        def failing(*args: object, **kwargs: object):
+            raise web_server.RenderError(
+                "Remotion 渲染失败（返回码 1）；请检查 plan 校验报错",
+                stage="渲染",
+                log_tail="Error: Composition not found\n    at render",
+            )
+
+        with mock.patch.object(web_server, "run_project_render", side_effect=failing):
+            resp = await self.client.post("/api/projects/render", json={"plan": plan})
+            self.assertEqual(resp.status, 202)
+            job_id = (await resp.json())["job"]["id"]
+            job = await self._wait_job(job_id)
+
+        self.assertEqual(job["status"], "failed", job)
+        error = job["error"]
+        self.assertEqual(error["stage"], "渲染")
+        self.assertIn("Remotion 渲染失败", error["message"])
+        self.assertIn("Composition not found", error["log_tail"])
+        self.assertEqual(error["log_tail"], error["logTail"])
+        self.assertTrue(error["retriable"])
+        self.assertTrue(job["retriable"])
+        self.assertEqual(job["errorCode"], "RENDER_ERROR")
+        self.assertEqual(job["failedStage"], "渲染")
+        self.assertIsNone(job["result"])
+        # 失败日志回填到 logs（stage/log_tail 回归断言），前端轮询可直接展示
+        error_logs = [entry for entry in job["logs"] if entry["stage"] == "error"]
+        self.assertTrue(error_logs, job["logs"])
+        self.assertIn("Remotion 渲染失败", error_logs[-1]["message"])
+
+    async def test_voice_clone_error_maps_to_failed_job(self) -> None:
+        plan = await self._plan()
+
+        def failing(*args: object, **kwargs: object):
+            raise web_server.VoiceCloneError(
+                web_server.MISSING_API_KEY, "缺少 FISH_AUDIO_API_KEY"
+            )
+
+        with mock.patch.object(web_server, "run_project_render", side_effect=failing):
+            resp = await self.client.post("/api/projects/render", json={"plan": plan})
+            job_id = (await resp.json())["job"]["id"]
+            job = await self._wait_job(job_id)
+
+        self.assertEqual(job["status"], "failed", job)
+        error = job["error"]
+        self.assertEqual(error["stage"], "配音")
+        self.assertEqual(error["code"], web_server.MISSING_API_KEY)
+        self.assertIn("API Key", error["message"])
+        self.assertTrue(error["retriable"])
+
+    async def test_unexpected_render_exception_maps_to_failed_job(self) -> None:
+        plan = await self._plan()
+
+        with mock.patch.object(
+            web_server, "run_project_render", side_effect=RuntimeError("ffmpeg exploded")
+        ):
+            resp = await self.client.post("/api/projects/render", json={"plan": plan})
+            job_id = (await resp.json())["job"]["id"]
+            job = await self._wait_job(job_id)
+
+        self.assertEqual(job["status"], "failed", job)
+        self.assertEqual(job["error"]["code"], "INTERNAL")
+        self.assertIn("ffmpeg exploded", job["error"]["message"])
+        self.assertTrue(job["error"]["retriable"])
+
+    async def test_render_jobs_are_serialized_by_render_lock(self) -> None:
+        plan = await self._plan()
+        events: list[tuple[str, float]] = []
+        state_lock = threading.Lock()
+        active = {"count": 0, "peak": 0}
+
+        def serialized_runner(job_id, plan_arg, workdir=None, progress_cb=None, **kwargs):
+            with state_lock:
+                active["count"] += 1
+                active["peak"] = max(active["peak"], active["count"])
+            events.append(("start", time.monotonic()))
+            time.sleep(0.12)
+            events.append(("end", time.monotonic()))
+            with state_lock:
+                active["count"] -= 1
+            return _fake_success_render(job_id, plan_arg, workdir, progress_cb)
+
+        with mock.patch.object(web_server, "run_project_render", serialized_runner):
+            first = await self.client.post("/api/projects/render", json={"plan": plan})
+            second = await self.client.post("/api/projects/render", json={"plan": plan})
+            self.assertEqual(first.status, 202)
+            self.assertEqual(second.status, 202)
+            job_ids = [
+                (await first.json())["job"]["id"],
+                (await second.json())["job"]["id"],
+            ]
+            jobs = [await self._wait_job(job_id) for job_id in job_ids]
+
+        self.assertEqual(len(set(job_ids)), 2)
+        self.assertEqual(active["peak"], 1, "两个项目渲染任务必须被 _RENDER_LOCK 串行化")
+        for job in jobs:
+            self.assertEqual(job["status"], "completed", job)
+        starts = sorted(value for kind, value in events if kind == "start")
+        ends = sorted(value for kind, value in events if kind == "end")
+        self.assertEqual(len(starts), 2)
+        self.assertEqual(len(ends), 2)
+        # 串行执行：第二个任务必须在第一个结束后才启动
+        self.assertLessEqual(ends[0], starts[1] + 0.01)
+
+
+class ProjectHelperUnitTest(unittest.TestCase):
+    """项目接口纯函数单测（不经 HTTP）。"""
+
+    def test_validate_asset_payload_matrix(self) -> None:
+        validate = web_server._validate_project_asset
+        self.assertIsNone(validate("shot.png", _asset_png()))
+        self.assertIsNone(validate("shot.jpg", JPG_MAGIC + b"\x00" * 32))
+        self.assertIsNone(validate("shot.webp", WEBP_MAGIC + b"\x00" * 32))
+        self.assertIsNone(validate("demo.mp4", MP4_MAGIC + b"\x00" * 32))
+        self.assertIsNone(validate("clip.mov", MOV_MAGIC + b"\x00" * 32))
+        # 扩展名与内容必须一致，绝不做静默兜底
+        self.assertIn("不一致", validate("shot.png", JPG_MAGIC + b"\x00" * 32) or "")
+        self.assertIn("不一致", validate("shot.png", MP4_MAGIC + b"\x00" * 32) or "")
+        self.assertIn("伪装", validate("shot.png", b"MZ\x90\x00") or "")
+        self.assertIn("为空", validate("shot.png", b"") or "")
+        self.assertIn("仅支持", validate("notes.txt", _asset_png()) or "")
+        self.assertTrue(validate("", _asset_png()))
+        self.assertIn(
+            "20MB",
+            validate("huge.png", PNG_MAGIC + b"\x00" * web_server.PROJECT_ASSET_MAX_BYTES) or "",
+        )
+
+    def test_safe_upload_name_matrix(self) -> None:
+        safe = web_server._safe_upload_name
+        self.assertEqual(safe("shot.png"), "shot.png")
+        self.assertEqual(safe("dir/sub/shot.png"), "shot.png")
+        self.assertIsNone(safe("../../evil.png"))
+        self.assertIsNone(safe(".hidden.png"))
+        self.assertIsNone(safe(".env"))
+        self.assertIsNone(safe("id_rsa"))
+        self.assertIsNone(safe("key.pem"))
+        self.assertIsNone(safe(""))
+        self.assertIsNone(safe("bad\x00.png"))
+
+    def test_bind_ui_asset_only_touches_ui_showcase(self) -> None:
+        plan = {
+            "scenes": [
+                {"id": "s1", "kind": "hook", "payload": {}},
+                {"id": "s4", "kind": "ui_showcase", "payload": {"asset": None}},
+            ]
+        }
+        bound = web_server._bind_ui_asset(plan, ["/api/projects/assets/p-1/shot.png"])
+        self.assertIsNone(bound["scenes"][0]["payload"].get("asset"))
+        self.assertEqual(
+            bound["scenes"][1]["payload"]["asset"], "/api/projects/assets/p-1/shot.png"
+        )
+        # 本批 asset_urls 内的既有素材保留
+        same = web_server._bind_ui_asset(bound, ["/api/projects/assets/p-1/shot.png"])
+        self.assertEqual(
+            same["scenes"][1]["payload"]["asset"], "/api/projects/assets/p-1/shot.png"
+        )
+        # 非本批上传的既有素材（旧会话残留）必须被本批第一张替换，绝不保留脏数据
+        again = web_server._bind_ui_asset(bound, ["/api/projects/assets/p-2/other.png"])
+        self.assertEqual(
+            again["scenes"][1]["payload"]["asset"], "/api/projects/assets/p-2/other.png"
+        )
+        # 外部 URL 注入的脏 asset 同样被替换
+        dirty = {
+            "scenes": [
+                {
+                    "id": "s4",
+                    "kind": "ui_showcase",
+                    "payload": {"asset": "https://evil.example/x.png"},
+                }
+            ]
+        }
+        cleaned = web_server._bind_ui_asset(dirty, ["/api/projects/assets/p-3/fixed.png"])
+        self.assertEqual(
+            cleaned["scenes"][0]["payload"]["asset"],
+            "/api/projects/assets/p-3/fixed.png",
+        )
+        # 无素材时保持 None，由渲染层走占位分支
+        untouched = web_server._bind_ui_asset(
+            {"scenes": [{"id": "s4", "kind": "ui_showcase", "payload": {"asset": None}}]}, []
+        )
+        self.assertIsNone(untouched["scenes"][0]["payload"]["asset"])
+
+    def test_progress_callback_maps_stage_to_percent(self) -> None:
+        job = {"id": "proj-test", "status": "running", "logs": []}
+        with web_server._JOBS_LOCK:
+            web_server._JOBS[job["id"]] = job
+        try:
+            web_server._project_progress_cb(job["id"], "配音", 0.1)
+            self.assertEqual(job["stage"], "配音")
+            self.assertEqual(job["progress"], 10)
+            web_server._project_progress_cb(job["id"], "封包", 0.95)
+            self.assertEqual(job["progress"], 95)
+            web_server._project_progress_cb(job["id"], "done", 1.0)
+            self.assertEqual(job["progress"], 100)
+            # done 只是进度到 100 的阶段回调：终态由 _run_project_job_sync 回写，
+            # 这里绝不把 status 置回 running
+            self.assertEqual(job["status"], "running")
+            # 进度只增不减：乱序 / 重发的阶段回调不会把进度拉回低刻度
+            web_server._project_progress_cb(job["id"], "配音", 0.1)
+            self.assertEqual(job["progress"], 100)
+            # 未知阶段/脏进度不抛错
+            web_server._project_progress_cb(job["id"], "weird", "not-a-number")
+            self.assertTrue(job["logs"])
+        finally:
+            with web_server._JOBS_LOCK:
+                web_server._JOBS.pop(job["id"], None)
+
+    def test_validate_render_workdir_defaults_and_rejects(self) -> None:
+        # 缺省 / 空串显式返回默认 PROJECT_RENDER_WORKDIR，调用方无需对 None 兜底
+        workdir, error = web_server._validate_render_workdir(None)
+        self.assertIsNone(error)
+        self.assertEqual(workdir, web_server.PROJECT_RENDER_WORKDIR.resolve())
+        workdir, error = web_server._validate_render_workdir("   ")
+        self.assertIsNone(error)
+        self.assertEqual(workdir, web_server.PROJECT_RENDER_WORKDIR.resolve())
+        # 越界目录走 _project_error 结构化错误码（与 handler 内其他校验一致）
+        for raw in ("/etc", "../..", 123, ["/tmp"]):
+            workdir, error = web_server._validate_render_workdir(raw)
+            self.assertIsNone(workdir)
+            self.assertIsNotNone(error)
+            self.assertEqual(error.status, 422)
+            payload = json.loads(error.text)
+            self.assertEqual(payload["error"], "INVALID_WORKDIR")
+            self.assertIn("渲染输出目录非法", payload["message"])
+
+    def test_voice_error_hints_cover_all_codes(self) -> None:
+        for code in (
+            web_server.MISSING_API_KEY,
+            web_server.AUTH_FAILED,
+            web_server.AUDIO_TOO_SHORT,
+            web_server.LOW_SNR,
+            web_server.FALLBACK_REQUIRED,
+            web_server.PROVIDER_ERROR,
+        ):
+            self.assertIn(code, web_server.VOICE_ERROR_HINTS)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
