@@ -2230,6 +2230,174 @@ class RendersListTestCase(ServerHarness):
         self.assertEqual(web_server._format_render_size(2048), "2 KB")
         self.assertEqual(web_server._format_render_size(3 * 1024 * 1024), "3.0 MB")
 
+
+class VoiceKeysEndpointTest(ServerHarness):
+    """``GET /api/voice-keys`` 配置状态只读回读回归（T16a）。
+
+    覆盖点
+    ------
+    * 响应体是 ``{fish_audio: bool, minimax: bool, elevenlabs: bool}`` 的**扁平布尔映射**，
+      键集合严格等于 ``VOICE_KEY_PROVIDERS`` 白名单（不多不少）；
+    * 三个 Key 全未配置 → 全 False（200，绝不 500，也不抛异常）；
+    * 空白 / 占位符（照抄 ``.env.example``）→ 视为未配置；
+    * 响应文本里**绝不出现任何明文 Key**，也不出现环境变量名；
+    * 只读 ``os.environ``：屏蔽 ``load_env`` 后结果只受进程环境变量影响。
+    """
+
+    ENV_KEYS = {
+        "fish_audio": "FISH_AUDIO_API_KEY",
+        "minimax": "MINIMAX_API_KEY",
+        "elevenlabs": "ELEVENLABS_API_KEY",
+    }
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._env_backup = {name: os.environ.get(name) for name in self.ENV_KEYS.values()}
+
+    def tearDown(self) -> None:
+        for name, value in self._env_backup.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+        super().tearDown()
+
+    def _clear_voice_keys(self) -> None:
+        for name in self.ENV_KEYS.values():
+            os.environ.pop(name, None)
+
+    async def _get_voice_keys(self) -> tuple[int, str, dict]:
+        # 屏蔽 .env 加载：断言只看进程环境里的哨兵值，不受仓库 .env 影响
+        with mock.patch.object(web_server, "load_env", lambda *a, **kw: None):
+            resp = await self.client.get("/api/voice-keys")
+        raw = await resp.text()
+        return resp.status, raw, json.loads(raw)
+
+    async def test_voice_keys_returns_boolean_map_and_no_plaintext(self) -> None:
+        sentinels = {
+            "FISH_AUDIO_API_KEY": "sk-fish-plaintext-sentinel-11c9",
+            "MINIMAX_API_KEY": "sk-minimax-plaintext-sentinel-6a04",
+            "ELEVENLABS_API_KEY": "sk-elevenlabs-plaintext-sentinel-d372",
+        }
+        for env_name, sentinel in sentinels.items():
+            os.environ[env_name] = sentinel
+
+        status, raw, body = await self._get_voice_keys()
+        self.assertEqual(status, 200)
+
+        # 扁平布尔映射：键集合严格等于白名单，值全部是 bool 且为 True
+        self.assertIsInstance(body, dict)
+        self.assertEqual(set(body), set(self.ENV_KEYS))
+        self.assertEqual(set(body), set(web_server.VOICE_KEY_PROVIDERS))
+        for provider in self.ENV_KEYS:
+            self.assertIsInstance(body[provider], bool, f"{provider} 必须是布尔值")
+            self.assertTrue(body[provider], f"{provider} 已配置哨兵值应为 True")
+
+        # 绝不回传明文 Key，也不回环境变量名（否则等于泄漏探测面）
+        for env_name, sentinel in sentinels.items():
+            self.assertNotIn(sentinel, raw, f"{env_name} 明文泄漏到 voice-keys 响应体")
+        for env_name in sentinels:
+            self.assertNotIn(env_name, raw, f"{env_name} 变量名不应出现在响应体")
+        # 响应字段只允许是 provider 名本身（不存在 key/value/apiKey 之类的明细字段）
+        for field in ("key", "value", "apiKey", "api_key", "secret", "configured"):
+            self.assertNotIn(field, raw)
+
+    async def test_voice_keys_all_unset_returns_all_false(self) -> None:
+        self._clear_voice_keys()
+        status, _raw, body = await self._get_voice_keys()
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            body,
+            {"fish_audio": False, "minimax": False, "elevenlabs": False},
+        )
+
+    async def test_voice_keys_blank_and_placeholder_values_are_unconfigured(self) -> None:
+        self._clear_voice_keys()
+        os.environ["FISH_AUDIO_API_KEY"] = "   "  # 纯空白
+        os.environ["MINIMAX_API_KEY"] = "your_api_key"  # 照抄 .env.example 的占位符
+        os.environ["ELEVENLABS_API_KEY"] = "CHANGEME"  # 占位符大小写不敏感
+
+        status, _raw, body = await self._get_voice_keys()
+        self.assertEqual(status, 200)
+        for provider in self.ENV_KEYS:
+            self.assertIs(body[provider], False, f"{provider} 占位/空白值不应算已配置")
+
+    async def test_voice_keys_mixed_state_reflects_env_only(self) -> None:
+        self._clear_voice_keys()
+        os.environ["FISH_AUDIO_API_KEY"] = "sk-fish-mixed-state-4c71"
+        status, _raw, body = await self._get_voice_keys()
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            body,
+            {"fish_audio": True, "minimax": False, "elevenlabs": False},
+        )
+
+
+class VoiceKeyStatusUnitTest(unittest.TestCase):
+    """voice-keys 布尔判定逻辑单测（不经 HTTP，纯函数层）。"""
+
+    ENV_KEYS = (
+        "FISH_AUDIO_API_KEY",
+        "MINIMAX_API_KEY",
+        "ELEVENLABS_API_KEY",
+    )
+
+    def test_whitelist_constant_matches_contract(self) -> None:
+        self.assertEqual(
+            web_server.VOICE_KEY_PROVIDERS,
+            {
+                "fish_audio": "FISH_AUDIO_API_KEY",
+                "minimax": "MINIMAX_API_KEY",
+                "elevenlabs": "ELEVENLABS_API_KEY",
+            },
+        )
+
+    def test_status_reflects_env_presence_only(self) -> None:
+        env_backup = {name: os.environ.get(name) for name in self.ENV_KEYS}
+        try:
+            for name in self.ENV_KEYS:
+                os.environ.pop(name, None)
+            self.assertEqual(
+                web_server._voice_key_status(),
+                {"fish_audio": False, "minimax": False, "elevenlabs": False},
+            )
+            # 只回布尔值：不泄漏取值内容
+            os.environ["MINIMAX_API_KEY"] = "sk-minimax-unit-9f2b"
+            status = web_server._voice_key_status()
+            self.assertIs(status["minimax"], True)
+            self.assertIs(status["fish_audio"], False)
+            self.assertIs(status["elevenlabs"], False)
+            self.assertTrue(all(isinstance(v, bool) for v in status.values()))
+            self.assertNotIn("sk-minimax-unit-9f2b", json.dumps(status))
+            self.assertNotIn("MINIMAX_API_KEY", json.dumps(status))
+        finally:
+            for name, value in env_backup.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+
+    def test_blank_and_placeholder_detection(self) -> None:
+        env_backup = {name: os.environ.get(name) for name in self.ENV_KEYS}
+        try:
+            os.environ["FISH_AUDIO_API_KEY"] = ""
+            self.assertFalse(web_server._voice_key_configured("FISH_AUDIO_API_KEY"))
+            os.environ["FISH_AUDIO_API_KEY"] = " \t\n "
+            self.assertFalse(web_server._voice_key_configured("FISH_AUDIO_API_KEY"))
+            os.environ["FISH_AUDIO_API_KEY"] = "placeholder"
+            self.assertFalse(web_server._voice_key_configured("FISH_AUDIO_API_KEY"))
+            os.environ["FISH_AUDIO_API_KEY"] = "sk-actually-configured-value"
+            self.assertTrue(web_server._voice_key_configured("FISH_AUDIO_API_KEY"))
+            # 变量根本不存在时返回 False（不 KeyError）
+            os.environ.pop("ELEVENLABS_API_KEY", None)
+            self.assertFalse(web_server._voice_key_configured("ELEVENLABS_API_KEY"))
+        finally:
+            for name, value in env_backup.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+
 class FatalErrorFallbackStructureTest(unittest.TestCase):
     """``web/static/app.js`` 初始化兜底结构回归（T15a）。
 

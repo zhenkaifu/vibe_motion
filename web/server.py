@@ -283,6 +283,72 @@ def _voice_provider_status() -> dict[str, dict[str, Any]]:
     }
 
 
+# ── 声音克隆 Key 配置状态回读（T16a）──────────────────────────────────────────
+#: ``GET /api/voice-keys`` 允许回读的 Provider 白名单（provider → 环境变量名）。
+#: 这是一份**封闭白名单**：接口只按它逐项判断「是否已配置」，绝不接受客户端传入的
+#: 环境变量名（否则会退化成任意环境变量的存在性探测器），也绝不回传任何明文 Key。
+#: 与上面的 ``VOICE_PROVIDER_ENV_KEYS``（health 用的嵌套 ``{"configured": bool}`` 口径）
+#: 是两份独立契约：health 供首屏探活用，voice-keys 供克隆表单做扁平布尔回读。
+VOICE_KEY_PROVIDERS: dict[str, str] = {
+    "fish_audio": "FISH_AUDIO_API_KEY",
+    "minimax": "MINIMAX_API_KEY",
+    "elevenlabs": "ELEVENLABS_API_KEY",
+}
+
+#: 常见占位符写法：照抄 ``.env.example`` 留下的占位值一律视为「未配置」。
+_VOICE_KEY_PLACEHOLDERS: frozenset[str] = frozenset({
+    "",
+    "changeme",
+    "change_me",
+    "change-me",
+    "none",
+    "null",
+    "todo",
+    "your_api_key",
+    "your-api-key",
+    "your_api_key_here",
+    "placeholder",
+    "xxx",
+    "xxxxxxxx",
+})
+
+
+def _voice_key_configured(env_key: str) -> bool:
+    """判断 ``env_key`` 对应的值是否「已配置」（非空、非空白、非占位符）。
+
+    只做布尔判定：**不返回、不记录** Key 内容，调用方拿不到明文。
+    """
+    raw = os.environ.get(env_key)
+    if raw is None:
+        return False
+    value = raw.strip()
+    if not value:
+        return False
+    return value.lower() not in _VOICE_KEY_PLACEHOLDERS
+
+
+def _voice_key_status() -> dict[str, bool]:
+    """返回白名单内各 Provider 的 Key 配置状态（扁平 ``{provider: bool}`` 映射）。"""
+    return {
+        name: _voice_key_configured(env_key)
+        for name, env_key in VOICE_KEY_PROVIDERS.items()
+    }
+
+
+async def handle_voice_keys(_request: web.Request) -> web.Response:
+    """GET /api/voice-keys：声音克隆 Key 配置状态只读回读（T16a）。
+
+    * 响应体固定为 ``{fish_audio: bool, minimax: bool, elevenlabs: bool}``；
+    * 只回布尔值，**绝不回传任何明文 Key**，也不回环境变量名；
+    * 只读 ``os.environ``：不打开、不解析、不回显 ``.env`` 内容；
+    * 不做网络探活 —— Key 是否真的有效由克隆 / 试听接口在使用时显式报错。
+    """
+    # 与 /api/health 同一口径：先幂等加载 .env（setdefault，进程环境变量优先），
+    # 免得前端在 health 之前调本接口时把 .env 里的 Key 误报成未配置。
+    load_env(ROOT / ".env")
+    return web.json_response(_voice_key_status())
+
+
 async def handle_health(_request: web.Request) -> web.Response:
     load_env(ROOT / ".env")
     return web.json_response({
@@ -2425,6 +2491,7 @@ def create_app() -> web.Application:
     app = web.Application(client_max_size=180 * 1024 * 1024, middlewares=[no_cache_ui_middleware])
     app.router.add_get("/", handle_index)
     app.router.add_get("/api/health", handle_health)
+    app.router.add_get("/api/voice-keys", handle_voice_keys)
     app.router.add_get("/api/themes", handle_list_themes)
     app.router.add_get("/api/bgm", handle_list_bgms)
     app.router.add_post("/api/bgm/upload", handle_upload_bgm)
