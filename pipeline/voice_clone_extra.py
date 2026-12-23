@@ -41,32 +41,60 @@ import wave
 from pathlib import Path
 from typing import Any
 
-from .voice_clone import (
-    AUTH_FAILED,
-    DEFAULT_HTTP_TIMEOUT,
-    FALLBACK_REQUIRED,
-    MISSING_API_KEY,
-    PROVIDER_ERROR,
-    SynthesisResult,
-    VoiceCloneError,
-    VoiceProvider,
-    _http_request,
-    validate_voice_sample,
-)
-from .voice_clone_cloud import (
-    FishAudioProvider,
-    MiniMaxProvider,
-    _assert_audio_bytes,
-    _build_multipart,
-    _extract_voice_id,
-    _looks_like_audio,
-    _mime_type,
-    _parse_json,
-    _read_audio_file,
-    _to_wav_path,
-    _wav_header_duration,
-    _write_audio,
-)
+try:  # 作为包导入（``pipeline.voice_clone_extra``）
+    from .voice_clone import (
+        AUTH_FAILED,
+        DEFAULT_HTTP_TIMEOUT,
+        FALLBACK_REQUIRED,
+        MISSING_API_KEY,
+        PROVIDER_ERROR,
+        SynthesisResult,
+        VoiceCloneError,
+        VoiceProvider,
+        _http_request,
+        validate_voice_sample,
+    )
+    from .voice_clone_cloud import (
+        FishAudioProvider,
+        MiniMaxProvider,
+        _assert_audio_bytes,
+        _build_multipart,
+        _extract_voice_id,
+        _looks_like_audio,
+        _mime_type,
+        _parse_json,
+        _read_audio_file,
+        _to_wav_path,
+        _wav_header_duration,
+        _write_audio,
+    )
+except ImportError:  # pragma: no cover - 作为脚本/顶层模块导入
+    from voice_clone import (  # type: ignore
+        AUTH_FAILED,
+        DEFAULT_HTTP_TIMEOUT,
+        FALLBACK_REQUIRED,
+        MISSING_API_KEY,
+        PROVIDER_ERROR,
+        SynthesisResult,
+        VoiceCloneError,
+        VoiceProvider,
+        _http_request,
+        validate_voice_sample,
+    )
+    from voice_clone_cloud import (  # type: ignore
+        FishAudioProvider,
+        MiniMaxProvider,
+        _assert_audio_bytes,
+        _build_multipart,
+        _extract_voice_id,
+        _looks_like_audio,
+        _mime_type,
+        _parse_json,
+        _read_audio_file,
+        _to_wav_path,
+        _wav_header_duration,
+        _write_audio,
+    )
 
 # --------------------------------------------------------------------------- #
 # 常量

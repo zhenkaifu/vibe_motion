@@ -61,7 +61,14 @@ from ip_profile import (  # noqa: E402
     ProfileNotFound,
     ProfileValidationError,
 )
-from music_library import ensure_preset_bgms, get_bgm, list_bgms, save_uploaded_bgm, separate_existing_bgm  # noqa: E402
+from music_library import (  # noqa: E402
+    ensure_preset_bgms,
+    get_bgm,
+    list_bgms,
+    resolve_bgm_path,
+    save_uploaded_bgm,
+    separate_existing_bgm,
+)
 from skill_library import (  # noqa: E402
     delete_skill,
     extract_template_and_skill_from_video,
@@ -1273,8 +1280,8 @@ async def handle_bgm_audio(request: web.Request) -> web.StreamResponse:
     bgm = get_bgm(bgm_id)
     if not bgm:
         raise web.HTTPNotFound(text="BGM not found")
-    path = Path(bgm["path"])
-    if not path.exists():
+    path = resolve_bgm_path(bgm)
+    if path is None:
         raise web.HTTPNotFound(text="BGM file missing")
     return web.FileResponse(path)
 
@@ -1284,8 +1291,8 @@ async def handle_bgm_original_audio(request: web.Request) -> web.StreamResponse:
     bgm = get_bgm(bgm_id)
     if not bgm or not bgm.get("originalPath"):
         raise web.HTTPNotFound(text="Original audio not found")
-    path = Path(bgm["originalPath"])
-    if not path.exists():
+    path = resolve_bgm_path(bgm, prefer_original=True)
+    if path is None:
         raise web.HTTPNotFound(text="Original audio file missing")
     return web.FileResponse(path)
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 import time
 import uuid
 from typing import Any
@@ -12,12 +11,12 @@ from typing import Any
 try:
     from .generate import AMBIENCES, ROOT, SCENE_TYPES, clean_text, load_env
     from .music_analysis import analyze_audio_file
-    from .music_library import ensure_preset_bgms, get_bgm
+    from .music_library import ensure_preset_bgms, get_bgm, resolve_bgm_path
     from .visual_themes import VALID_THEME_IDS
 except ImportError:
     from generate import AMBIENCES, ROOT, SCENE_TYPES, clean_text, load_env
     from music_analysis import analyze_audio_file
-    from music_library import ensure_preset_bgms, get_bgm
+    from music_library import ensure_preset_bgms, get_bgm, resolve_bgm_path
     from visual_themes import VALID_THEME_IDS
 
 TEMPLATES_DIR = ROOT / "templates" / "library"
@@ -377,9 +376,12 @@ def create_template_from_music(
     bgm = get_bgm(bgm_id)
     if not bgm:
         raise ValueError(f"找不到背景音乐：{bgm_id}")
-    bgm_path = Path(bgm["path"])
-    if not bgm_path.exists():
-        raise FileNotFoundError(f"背景音乐文件不存在：{bgm_path}")
+    bgm_path = resolve_bgm_path(bgm)
+    if bgm_path is None:
+        raise FileNotFoundError(
+            f"背景音乐文件不存在：{bgm.get('path') or bgm.get('filename') or bgm_id}"
+            "（工程目录搬迁后请重新上传该音频，或在模板库中替换 BGM）"
+        )
 
     analysis = bgm["analysis"]
     if scene_count is not None and scene_count != len(analysis.get("sections", [])):
@@ -413,7 +415,7 @@ def create_template_from_music(
             "color": bgm.get("color", "#E3B35A"),
             "isPreset": bool(bgm.get("isPreset", False)),
             "filename": bgm["filename"],
-            "path": bgm["path"],
+            "path": str(bgm_path),
             "analysis": analysis,
         },
         "styleProfile": plan["styleProfile"],
@@ -488,9 +490,12 @@ def swap_template_bgm(template_id: str, new_bgm_id: str) -> dict[str, Any]:
     bgm = get_bgm(new_bgm_id)
     if not bgm:
         raise ValueError(f"找不到背景音乐：{new_bgm_id}")
-    bgm_path = Path(bgm["path"])
-    if not bgm_path.exists():
-        raise FileNotFoundError(f"背景音乐文件不存在：{bgm_path}")
+    bgm_path = resolve_bgm_path(bgm)
+    if bgm_path is None:
+        raise FileNotFoundError(
+            f"背景音乐文件不存在：{bgm.get('path') or bgm.get('filename') or new_bgm_id}"
+            "（工程目录搬迁后请重新上传该音频，或在模板库中替换 BGM）"
+        )
 
     slot_count = len(tpl.get("slots", [])) or 5
     analysis = bgm["analysis"]
@@ -518,7 +523,7 @@ def swap_template_bgm(template_id: str, new_bgm_id: str) -> dict[str, Any]:
         "color": bgm.get("color", "#E3B35A"),
         "isPreset": bool(bgm.get("isPreset", False)),
         "filename": bgm["filename"],
-        "path": bgm["path"],
+        "path": str(bgm_path),
         "analysis": analysis,
     }
     tpl["slots"] = new_slots

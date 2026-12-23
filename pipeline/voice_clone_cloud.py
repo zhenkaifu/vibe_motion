@@ -34,16 +34,28 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .voice_clone import (
-    DEFAULT_HTTP_TIMEOUT,
-    MISSING_API_KEY,
-    PROVIDER_ERROR,
-    SynthesisResult,
-    VoiceCloneError,
-    VoiceProvider,
-    _http_request,
-    validate_voice_sample,
-)
+try:  # 作为包导入（``pipeline.voice_clone_cloud``）
+    from .voice_clone import (
+        DEFAULT_HTTP_TIMEOUT,
+        MISSING_API_KEY,
+        PROVIDER_ERROR,
+        SynthesisResult,
+        VoiceCloneError,
+        VoiceProvider,
+        _http_request,
+        validate_voice_sample,
+    )
+except ImportError:  # pragma: no cover - 作为脚本/顶层模块导入
+    from voice_clone import (  # type: ignore
+        DEFAULT_HTTP_TIMEOUT,
+        MISSING_API_KEY,
+        PROVIDER_ERROR,
+        SynthesisResult,
+        VoiceCloneError,
+        VoiceProvider,
+        _http_request,
+        validate_voice_sample,
+    )
 
 # --------------------------------------------------------------------------- #
 # 常量

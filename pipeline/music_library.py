@@ -394,6 +394,55 @@ def _save_index(index: dict[str, dict[str, Any]]) -> None:
     BGM_INDEX_PATH.write_text(json.dumps(index, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def _bgm_search_dirs() -> list[Path]:
+    """BGM 文件的候选搜索目录（预设 → 上传 → BGM 根目录）。"""
+    return [BGM_PRESETS_DIR, BGM_UPLOADS_DIR, TEMPLATES_ROOT / "bgm"]
+
+
+def resolve_bgm_path(entry: dict[str, Any] | None, *, prefer_original: bool = False) -> Path | None:
+    """把 BGM 条目（音乐库索引项或模版内嵌的 ``bgm``）解析成一个**真实存在**的文件路径。
+
+    索引项与 ``templates/library/*.json`` 里写的都是入库当时的**绝对路径**。工程目录
+    改名或整体搬迁后，这些绝对路径会集体悬空，模版渲染随即在 ffmpeg 处报
+    ``No such file or directory``。这里按顺序自愈解析：
+
+    1. 条目里记录的绝对路径仍然有效 → 原样返回（正常安装零行为变化）；
+    2. 否则在 ``templates/bgm``（presets / uploads / 根目录）下按**同名文件**重新定位；
+    3. 仍找不到 → 返回 ``None``，由调用方抛出显式错误（绝不返回不存在的路径）。
+
+    ``prefer_original=True`` 时**只**解析 ``originalPath``（用于「含人声原音」的读取与
+    分离入口）：不得回退到 ``path``，否则会把纯伴奏当成原音静默返回。
+
+    本函数**纯只读**：不写索引、不改条目、不创建文件，可安全用于只读接口。
+    """
+    if not isinstance(entry, dict):
+        return None
+    keys = ("originalPath",) if prefer_original else ("path", "originalPath")
+    for key in keys:
+        raw = entry.get(key)
+        if not raw:
+            continue
+        candidate = Path(str(raw))
+        if candidate.exists():
+            return candidate
+
+    name_keys = keys if prefer_original else ("filename",) + keys
+    names: list[str] = []
+    for key in name_keys:
+        raw = entry.get(key)
+        if not raw:
+            continue
+        name = Path(str(raw)).name
+        if name and name not in names:
+            names.append(name)
+    for directory in _bgm_search_dirs():
+        for name in names:
+            candidate = directory / name
+            if candidate.exists():
+                return candidate
+    return None
+
+
 def ensure_preset_bgms() -> list[dict[str, Any]]:
     """确保 4 首多风格预设 BGM 均已合成并完成真实音频分析。"""
     BGM_PRESETS_DIR.mkdir(parents=True, exist_ok=True)
@@ -426,8 +475,12 @@ def ensure_preset_bgms() -> list[dict[str, Any]]:
             }
             changed = True
 
-    # 清理已失效的上传记录
-    stale = [k for k, v in index.items() if not v.get("isPreset") and not Path(v.get("path", "")).exists()]
+    # 清理已失效的上传记录（解析器能在 templates/bgm 下按同名文件找回的不算失效，
+    # 避免工程目录改名/搬迁后把仍然可用的上传音频从索引里误删）
+    stale = [
+        k for k, v in index.items()
+        if not v.get("isPreset") and resolve_bgm_path(v) is None
+    ]
     for k in stale:
         del index[k]
         changed = True
@@ -550,9 +603,17 @@ def separate_existing_bgm(bgm_id: str, engine: str = "auto") -> dict[str, Any]:
     source = get_bgm(bgm_id)
     if not source:
         raise ValueError(f"找不到背景音乐：{bgm_id}")
-    src_path = Path(source.get("originalPath") or source["path"])
-    if not src_path.exists():
-        raise FileNotFoundError(f"音频文件不存在：{src_path}")
+    if source.get("originalPath"):
+        # 条目明确声明了「含人声原音」就只认原音：解析不到必须显式报错，
+        # 绝不静默改用纯伴奏（那会把已经分离过的音轨再分离一次，属于静默降级）
+        src_path = resolve_bgm_path(source, prefer_original=True)
+    else:
+        src_path = resolve_bgm_path(source)
+    if src_path is None:
+        raise FileNotFoundError(
+            f"音频文件不存在：{source.get('originalPath') or source.get('path')}"
+            "（工程目录搬迁后请重新上传该音频）"
+        )
 
     BGM_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
     new_id = f"acc-{uuid.uuid4().hex[:10]}"

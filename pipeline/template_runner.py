@@ -36,6 +36,7 @@ try:
         validate_storyboard,
     )
     from .music_analysis import convert_to_render_bgm, next_beat_after
+    from .music_library import resolve_bgm_path
     from .scene_animator import generate_bespoke_shot_animations
 except ImportError:
     from director import build_director_plan, verify_director_plan
@@ -61,6 +62,7 @@ except ImportError:
         validate_storyboard,
     )
     from music_analysis import convert_to_render_bgm, next_beat_after
+    from music_library import resolve_bgm_path
     from scene_animator import generate_bespoke_shot_animations
 
 ProgressCallback = Callable[[str, int, str], None]
@@ -275,7 +277,13 @@ def create_beat_aligned_timeline(
 
     PUBLIC_DIR.mkdir(parents=True, exist_ok=True)
     bgm_wav = PUBLIC_DIR / "bgm.wav"
-    convert_to_render_bgm(Path(bgm_info["path"]), bgm_wav, SAMPLE_RATE)
+    bgm_source = resolve_bgm_path(bgm_info)
+    if bgm_source is None:
+        raise FileNotFoundError(
+            f"背景音乐文件不存在：{bgm_info.get('path') or bgm_info.get('filename')}"
+            "（工程目录搬迁后请在音乐库重新上传该音频，或为模版替换 BGM）"
+        )
+    convert_to_render_bgm(bgm_source, bgm_wav, SAMPLE_RATE)
 
     language = storyboard["language"]
     scenes = storyboard["scenes"]
