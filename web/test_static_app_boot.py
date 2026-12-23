@@ -1,0 +1,833 @@
+#!/usr/bin/env python3
+"""``web/static/app.js`` 顶层启动回归测试（TDZ 防回归）。
+
+背景（quick 修复）
+------------------
+``app.js`` 里 IP 档案弹窗（T13d1a）以及头像 / 声纹 / Key 配置等模块的
+``const`` 声明（如 ``IP_PROFILE_FIELD_ERRORS``）都排在 ``bindEvents()``
+之后，而 ``bindEvents()`` 会同步调用 ``bindIpProfileModal()`` →
+``ipEnsureProfileModal()``。此前 ``boot()`` 的调用点位于文件中部（早于
+这些 ``const`` 声明），于是页面一加载就抛：
+
+    Uncaught ReferenceError: Cannot access 'IP_PROFILE_FIELD_ERRORS'
+    before initialization
+        at ipEnsureProfileModal (...)
+
+修复手段：把 ``boot();`` 的调用点挪到文件最末尾，保证所有模块级
+``const`` / ``let`` 声明都已求值。
+
+本测试用 Node 在最小 DOM stub 下真实执行整份 ``app.js``，断言：
+
+* 顶层求值不抛任何 ``ReferenceError`` / TDZ 错误；
+* ``boot()`` 确实在最末尾被调用（即 ``bindEvents()`` 已经跑过）；
+* ``ipEnsureProfileModal()`` 被调用时不再踩 TDZ。
+
+若环境没有 Node，则跳过（不静默通过：``skipTest`` 会在 pytest 报告里显式留痕）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+APP_JS = ROOT / "web" / "static" / "app.js"
+
+# 最小 DOM / 浏览器 stub：足以让 app.js 顶层求值与 boot() 跑完，不引入 jsdom。
+# 与仓库里既有的排查思路一致（存在性优先：getElementById 缺失时惰性造节点）。
+_STUB_JS = r"""
+const fs = require('fs');
+const vm = require('vm');
+
+// 目标文件走环境变量（不依赖 argv 位置：`node -e` 与脚本文件执行时
+// process.argv 的排列不同，按位置取容易读错文件）。
+const code = fs.readFileSync(process.env.APP_JS_PATH, 'utf8');
+
+function makeEl(tag) {
+  const el = {
+    tagName: (tag || 'div').toUpperCase(),
+    id: '',
+    className: '',
+    textContent: '',
+    innerHTML: '',
+    value: '',
+    hidden: false,
+    disabled: false,
+    checked: false,
+    type: '',
+    style: {},
+    dataset: {},
+    files: null,
+    parentElement: null,
+    children: [],
+    isConnected: true,
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    setAttribute() {},
+    getAttribute() { return null; },
+    removeAttribute() {},
+    appendChild(c) { this.children.push(c); if (c) c.parentElement = this; return c; },
+    removeChild(c) { this.children = this.children.filter((x) => x !== c); return c; },
+    remove() {},
+    insertBefore(c) { this.children.unshift(c); if (c) c.parentElement = this; return c; },
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() { return true; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+    focus() {},
+    click() {},
+    contains() { return false; },
+    get firstChild() { return this.children[0] || null; },
+    get childElementCount() { return this.children.length; },
+    getBoundingClientRect() { return { top: 0, left: 0, width: 0, height: 0 }; },
+    scrollIntoView() {},
+  };
+  return el;
+}
+
+const els = new Map();
+const documentStub = {
+  readyState: 'complete',
+  head: makeEl('head'),
+  body: makeEl('body'),
+  documentElement: makeEl('html'),
+  getElementById(id) {
+    if (!id) return null;
+    if (!els.has(id)) {
+      const el = makeEl('div');
+      el.id = id;
+      els.set(id, el);
+    }
+    return els.get(id);
+  },
+  createElement: makeEl,
+  createTextNode: (t) => ({ nodeValue: t }),
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+  removeEventListener() {},
+};
+documentStub.documentElement.appendChild(documentStub.body);
+
+const sandbox = {
+  console,
+  document: documentStub,
+  navigator: { userAgent: 'node', clipboard: { writeText: async () => {} } },
+  location: {
+    href: 'http://127.0.0.1:8888/',
+    origin: 'http://127.0.0.1:8888',
+    search: '',
+    pathname: '/',
+    hash: '',
+  },
+  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  fetch: () => Promise.resolve({
+    ok: true,
+    status: 200,
+    json: async () => ({ ok: true }),
+    text: async () => '{}',
+  }),
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+  setInterval: () => 0,
+  clearInterval: () => {},
+  requestAnimationFrame: () => 0,
+  cancelAnimationFrame: () => {},
+  addEventListener() {},
+  removeEventListener() {},
+  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  URL: { createObjectURL: () => 'blob:x', revokeObjectURL() {} },
+  alert() {},
+  confirm: () => true,
+  prompt: () => '',
+  Headers: class {},
+  FormData: class {},
+  Event: class {},
+  CustomEvent: class {},
+  ErrorEvent: class {},
+};
+sandbox.window = sandbox;
+sandbox.self = sandbox;
+sandbox.globalThis = sandbox;
+
+vm.createContext(sandbox);
+
+const result = {
+  ok: false,
+  error: null,
+  rejections: [],
+  bootCallPresent: false,
+  modalBound: false,
+};
+
+function capture(err) {
+  return {
+    name: (err && err.name) || 'Error',
+    message: (err && err.message) || String(err),
+    stack: String((err && err.stack) || '').split('\n').slice(0, 8).join('\n'),
+  };
+}
+
+// boot() 是 async 函数：TDZ 错误会以「未处理的 Promise 拒绝」形式逃出来，
+// 同步 try/catch 抓不到（result.ok 会仍是 true）。所以必须显式挂
+// unhandledRejection 监听，并且等一个宏任务之后才下结论。
+process.on('unhandledRejection', (reason) => {
+  result.rejections.push(capture(reason));
+});
+
+try {
+  vm.runInContext(code, sandbox, { filename: 'app.js' });
+  result.ok = true;
+} catch (err) {
+  result.error = capture(err);
+}
+
+// boot() 在最末尾被调用 → bindEvents() 已跑过 → IP 档案弹窗事件已绑定。
+try {
+  result.bootCallPresent = /(^|\n)boot\(\);\s*$/.test(code.trimEnd() + '\n');
+  result.modalBound = !!(
+    sandbox.document.getElementById('ip-profile-modal') &&
+    typeof sandbox.bindIpProfileModal === 'function' &&
+    sandbox.bindIpProfileModal._bound
+  );
+} catch (err) {
+  result.probeError = String((err && err.message) || err);
+}
+
+// 等几个宏任务，让 boot() 的 Promise 链（含可能的 TDZ 拒绝）浮出水面。
+let ticks = 0;
+const timer = setInterval(() => {
+  ticks += 1;
+  if (ticks < 5) return;
+  clearInterval(timer);
+  console.log(JSON.stringify(result));
+  process.exit(0);
+}, 10);
+"""
+
+
+def _node_path() -> str | None:
+    return shutil.which("node")
+
+
+class StaticAppBootTest(unittest.TestCase):
+    """整份 app.js 顶层求值必须无 TDZ / ReferenceError。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.node = _node_path()
+        if not cls.node:
+            raise unittest.SkipTest("未找到 node，跳过 app.js 顶层启动回归（需 Node 24）")
+        if not APP_JS.exists():  # pragma: no cover - 仓库结构被破坏时明确失败
+            raise AssertionError(f"缺少 {APP_JS}")
+        cls.result = cls._run_app()
+
+    @classmethod
+    def _run_app(cls) -> dict:
+        env = dict(os.environ, APP_JS_PATH=str(APP_JS))
+        proc = subprocess.run(
+            [cls.node, "-e", _STUB_JS],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=env,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(
+                "node 执行 app.js stub 失败：\n"
+                f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
+            )
+        lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+        if not lines:  # pragma: no cover
+            raise AssertionError(f"stub 无输出；stderr: {proc.stderr}")
+        return json.loads(lines[-1])
+
+    def test_no_reference_error_on_top_level_eval(self) -> None:
+        """顶层求值不得抛 ReferenceError（TDZ）。"""
+        err = self.result.get("error")
+        self.assertTrue(
+            self.result.get("ok"),
+            msg=f"app.js 顶层求值抛错：{json.dumps(err, ensure_ascii=False, indent=2)}",
+        )
+
+    def test_no_tdz_message(self) -> None:
+        """错误信息里不得出现 'before initialization'（TDZ 指纹）。"""
+        err = self.result.get("error") or {}
+        blob = f"{err.get('name')} {err.get('message')} {err.get('stack')}"
+        self.assertNotIn("before initialization", blob)
+
+    def test_no_unhandled_rejection(self) -> None:
+        """boot() 的 async 链路不得产生未处理的 Promise 拒绝。
+
+        TDZ 错误在 ``boot()``（async）内部抛出时会变成 unhandledRejection，
+        同步 try/catch 抓不到 —— 这正是本任务 bug 的真实逃逸路径，必须显式断言。
+        """
+        rejections = self.result.get("rejections") or []
+        self.assertEqual(
+            rejections,
+            [],
+            msg=f"boot() 链路抛出了未处理的 Promise 拒绝：{rejections}",
+        )
+
+    def test_no_tdz_in_rejections(self) -> None:
+        """拒绝原因里同样不得含 TDZ 指纹。"""
+        rejections = self.result.get("rejections") or []
+        blob = json.dumps(rejections, ensure_ascii=False)
+        self.assertNotIn("before initialization", blob)
+        self.assertNotIn("IP_PROFILE_FIELD_ERRORS", blob)
+
+    def test_boot_call_is_last_statement(self) -> None:
+        """boot() 的调用点在文件最末尾（所有 const/let 声明之后）。"""
+        self.assertTrue(
+            self.result.get("bootCallPresent"),
+            msg="boot(); 未出现在文件末尾 —— 又会被提前到 const 声明之前，TDZ 会复现",
+        )
+
+    def test_ip_profile_modal_binding_ran(self) -> None:
+        """bindIpProfileModal() 已执行（说明 boot → bindEvents 链路跑通）。"""
+        self.assertTrue(
+            self.result.get("modalBound"),
+            msg="bindIpProfileModal 未绑定：boot() 可能没跑或提前 return 了",
+        )
+
+    def test_sources_do_not_reference_boot_before_declaration_block(self) -> None:
+        """静态断言：中部不再留有孤立的 boot(); 调用。"""
+        text = APP_JS.read_text(encoding="utf-8")
+        stripped = [ln.strip() for ln in text.splitlines()]
+        idxs = [i for i, ln in enumerate(stripped) if ln == "boot();"]
+        self.assertEqual(
+            len(idxs), 1,
+            msg=f"顶层 boot(); 调用点应唯一，实际 {len(idxs)} 处：{idxs}",
+        )
+        last_code = max(i for i, ln in enumerate(stripped) if ln and not ln.startswith("//"))
+        self.assertEqual(
+            idxs[0], last_code,
+            msg="boot(); 必须位于文件最后一条可执行语句",
+        )
+
+
+class ProjectIpFirstScreenGuardTest(unittest.TestCase):
+    """T17a：Project IP 首屏渲染入口的四件套防御（静态断言）。
+
+    空白首屏的两条根因：
+      1. ``boot()`` 探活失败直接 ``return``，首屏工作流渲染没被触发（修复见 T17b）；
+      2. 首屏渲染入口本身缺防御 → 任一 ``#pi-*`` 节点缺失即 throw，异常冒泡后被
+         全局 error/unhandledrejection 兜底接住，页面只剩一条错误条 = 空白首屏。
+
+    本类只锁「入口本身」的四件套：piSafeNode 探测 / piEnsureContainer 幂等懒建 /
+    外层 try 包裹 / 异常降级骨架空态，外加「首屏渲染不依赖后端在线」。
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = APP_JS.read_text(encoding="utf-8")
+        cls.lines = cls.text.splitlines()
+
+    # ── 工具：按函数名截取函数体（按大括号配平，允许嵌套）──────────────
+    @classmethod
+    def _function_body(cls, name: str) -> str:
+        """取出 ``function <name>(...) { ... }`` 的函数体；找不到直接 fail。"""
+        pattern = re.compile(rf"^(?:async\s+)?function\s+{re.escape(name)}\s*\(", re.M)
+        match = pattern.search(cls.text)
+        if not match:
+            raise AssertionError(f"app.js 里找不到函数 {name}()")
+        start = cls.text.index("{", match.end())
+        depth = 0
+        for idx in range(start, len(cls.text)):
+            ch = cls.text[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return cls.text[start:idx + 1]
+        raise AssertionError(f"函数 {name}() 的大括号没有配平")
+
+    # ── ① piSafeNode 探测关键节点 ────────────────────────────────────────
+    def test_first_screen_entry_exists(self) -> None:
+        """首屏渲染入口 piBootFirstScreen() 必须存在（且被 boot() 调用）。"""
+        self.assertIn("function piBootFirstScreen()", self.text)
+        boot_body = self._function_body("boot")
+        self.assertIn("piBootFirstScreen()", boot_body)
+
+    def test_first_screen_probes_nodes_with_piSafeNode(self) -> None:
+        """四件套①：首屏入口必须用 piSafeNode 探测 #pi-* 关键节点。"""
+        body = self._function_body("piEnsureFirstScreenNodes")
+        self.assertIn("piSafeNode(", body)
+        # 关键节点 id 清单必须包含步骤条 / 分镜区 / 渲染区。
+        for node_id in ("pi-steps", "pi-scenes", "pi-progress-stages", "pi-result"):
+            self.assertIn(
+                f"'{node_id}'", self.text,
+                msg=f"首屏关键节点清单里缺少 #{node_id}",
+            )
+        self.assertIn("PI_FIRST_SCREEN_NODE_IDS", self.text)
+
+    # ── ② piEnsureContainer 幂等懒建骨架 ────────────────────────────────
+    def test_first_screen_lazily_creates_containers(self) -> None:
+        """四件套②：缺失节点用 piEnsureContainer 惰性创建（index.html 零改动）。"""
+        body = self._function_body("piEnsureFirstScreenNodes")
+        self.assertIn("piEnsureContainer(", body,
+                      msg="首屏入口必须在节点缺失时惰性创建骨架")
+
+    def test_first_screen_skeleton_is_idempotent(self) -> None:
+        """幂等：骨架创建前必须做 childElementCount / 已存在判断，避免堆叠。"""
+        body = self._function_body("piEnsureFirstScreenSkeleton")
+        self.assertIn("childElementCount", body,
+                      msg="骨架空态必须先判断 childElementCount，避免重复堆叠")
+        self.assertIn("piSafeNode(PI_FIRST_SCREEN_SKELETON_ID)", body)
+
+    # ── ③ 入口外层 try 包裹 ─────────────────────────────────────────────
+    def test_first_screen_entry_wrapped_in_try(self) -> None:
+        """四件套③：首屏入口函数外层必须是 try/catch（异常不外泄到 boot）。"""
+        body = self._function_body("piBootFirstScreen")
+        self.assertIn("try {", body, msg="首屏入口必须整体 try 包裹")
+        self.assertIn("} catch (err) {", body, msg="首屏入口必须有 catch 兜底")
+        # 异常不得重新抛给 boot / 全局兜底。
+        self.assertNotIn("throw err", body)
+        self.assertNotIn("throw new", body)
+
+    # ── ④ 异常降级骨架空态 ──────────────────────────────────────────────
+    def test_first_screen_degrades_to_skeleton_on_error(self) -> None:
+        """四件套④：异常时必须渲染骨架空态（可读中文文案），不能是纯白页。"""
+        body = self._function_body("piBootFirstScreen")
+        self.assertIn("piWriteFirstScreenSkeletonMessage", body,
+                      msg="catch 分支必须写入骨架空态文案")
+        self.assertIn("degraded: true", body,
+                      msg="降级结果必须显式标记 degraded: true")
+        # 空态文案必须是非空中文提示（不能是空串占位）。
+        self.assertIn("PI_FIRST_SCREEN_SKELETON_TEXT", self.text)
+        self.assertRegex(
+            self.text,
+            r"PI_FIRST_SCREEN_SKELETON_TEXT\s*=\s*\n?\s*'[^']*[\u4e00-\u9fff][^']*';",
+            msg="骨架空态文案必须是可读中文提示",
+        )
+
+    def test_degraded_skeleton_renders_both_states(self) -> None:
+        """骨架空态写入函数必须自带 try（兜底渲染自身绝不能再抛）。"""
+        body = self._function_body("piWriteFirstScreenSkeletonMessage")
+        self.assertIn("try {", body)
+        self.assertIn("box.textContent", body)
+
+    # ── 首屏渲染不依赖后端在线 ──────────────────────────────────────────
+    def test_first_screen_render_precedes_health_probe(self) -> None:
+        """首屏骨架必须在探活（``apiProbeHealth``）之前同步渲染。
+
+        探活失败会 ``return`` 掉后面所有首屏加载器 —— 首屏骨架若排在探活之后，
+        「后端未启动」时 Project IP 首屏就是纯白页。
+        """
+        boot_body = self._function_body("boot")
+        idx_first_screen = boot_body.find("piBootFirstScreen()")
+        idx_probe = boot_body.find("apiProbeHealth()")
+        self.assertNotEqual(idx_first_screen, -1)
+        self.assertNotEqual(idx_probe, -1)
+        self.assertLess(
+            idx_first_screen, idx_probe,
+            msg="piBootFirstScreen() 必须在 apiProbeHealth() 之前调用（不依赖后端在线）",
+        )
+
+    def test_first_screen_is_sync_not_await(self) -> None:
+        """首屏渲染入口是同步函数 —— 不能被 await/网络请求阻塞。"""
+        self.assertNotIn("async function piBootFirstScreen()", self.text)
+        body = self._function_body("piBootFirstScreenInner")
+        self.assertNotIn("await ", body,
+                         msg="首屏渲染不得 await 任何网络调用")
+
+    # ── 全局兜底不得掩盖首屏渲染失败 ─────────────────────────────────────
+    def test_fatal_fallback_not_used_as_first_screen_patch(self) -> None:
+        """首屏入口不得借 renderFatalError 兜底把失败糊过去。
+
+        失败要就地降级成骨架空态（对用户可见、可重试），而不是只留一条错误条。
+        """
+        body = self._function_body("piBootFirstScreen")
+        self.assertNotIn("renderFatalError", body)
+
+
+_FIRSTSCREEN_PROBE_JS = r"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync(process.env.APP_JS_PATH, 'utf8');
+
+function makeEl(tag) {
+  const el = {
+    tagName: (tag || 'div').toUpperCase(), id: '', className: '', textContent: '',
+    innerHTML: '', value: '', hidden: false, disabled: false, checked: false, type: '',
+    style: {}, dataset: {}, files: null, parentElement: null, children: [], isConnected: true,
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
+    appendChild(c) { this.children.push(c); if (c) c.parentElement = this; return c; },
+    removeChild(c) { this.children = this.children.filter((x) => x !== c); return c; },
+    remove() {}, insertBefore(c) { this.children.unshift(c); if (c) c.parentElement = this; return c; },
+    addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; },
+    querySelector() { return null; }, querySelectorAll() { return []; }, closest() { return null; },
+    focus() {}, click() {}, contains() { return false; },
+    get firstChild() { return this.children[0] || null; },
+    get childElementCount() { return this.children.length; },
+    getBoundingClientRect() { return { top: 0, left: 0, width: 0, height: 0 }; },
+    scrollIntoView() {},
+  };
+  return el;
+}
+
+// 模拟 index.html 的 #pi-* 节点被裁剪/改名的情形：这些 id 一律 getElementById → null。
+const MISSING = new Set((process.env.MISSING_IDS || '').split(',').filter(Boolean));
+const els = new Map();
+const createdIds = [];
+const documentStub = {
+  readyState: 'complete', head: makeEl('head'), body: makeEl('body'), documentElement: makeEl('html'),
+  getElementById(id) {
+    if (!id) return null;
+    // 惰性创建（piEnsureContainer）现场造出来的节点已登记进 els → 优先返回，
+    // 这正是本测试要断言的修复行为（「原先缺失，现在被补回来了」）。
+    // index.html 里本来就不存在的 id（MISSING）在未被创建前一律返回 null。
+    if (els.has(id)) return els.get(id);
+    if (MISSING.has(id)) return null;
+    const el = makeEl('div');
+    el.id = id;
+    els.set(id, el);
+    return el;
+  },
+  createElement(tag) {
+    const e = makeEl(tag);
+    createdIds.push(e);
+    // 惰性创建的节点 id 在赋值后才会写回，用 defineProperty 钩住：写入即登记到
+    // els map，这样 node-by-id 查询能看到 piEnsureContainer 现场造出来的节点。
+    let _id = '';
+    Object.defineProperty(e, 'id', {
+      get() { return _id; },
+      set(v) { _id = v; if (v) els.set(v, e); },
+      enumerable: true,
+      configurable: true,
+    });
+    return e;
+  },
+  createTextNode: (t) => ({ nodeValue: t }),
+  querySelector() { return null; }, querySelectorAll() { return []; },
+  addEventListener() {}, removeEventListener() {},
+};
+documentStub.documentElement.appendChild(documentStub.body);
+
+const warns = [];
+const consoleProxy = {
+  log() {},
+  warn: (...a) => warns.push(String(a.join(' '))),
+  error: (...a) => warns.push(String(a.join(' '))),
+};
+
+const sandbox = {
+  console: consoleProxy, document: documentStub,
+  navigator: { userAgent: 'node', clipboard: { writeText: async () => {} } },
+  location: { href: 'http://127.0.0.1:8888/', origin: 'http://127.0.0.1:8888', search: '', pathname: '/', hash: '' },
+  // 恢复 project-ip 模式（localStorage 里的 Studio 模式）
+  localStorage: { getItem: (k) => (k === 'studio-mode' ? 'project-ip' : null), setItem() {}, removeItem() {} },
+  sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  // 后端不可用（探活必失败）—— 首屏骨架仍必须可见。
+  fetch: () => Promise.reject(new Error('ECONNREFUSED')),
+  setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+  requestAnimationFrame: () => 0, cancelAnimationFrame: () => {},
+  addEventListener() {}, removeEventListener() {},
+  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  URL: { createObjectURL: () => 'blob:x', revokeObjectURL() {} },
+  alert() {}, confirm: () => true, prompt: () => '',
+  Headers: class {}, FormData: class {}, Event: class {}, CustomEvent: class {}, ErrorEvent: class {},
+};
+sandbox.window = sandbox; sandbox.self = sandbox; sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+
+const out = { errors: [], rejections: [], createdPiIds: [], skeleton: null, steps: null, warnings: [] };
+process.on('unhandledRejection', (r) => out.rejections.push(String((r && r.message) || r)));
+
+try {
+  vm.runInContext(code, sandbox, { filename: 'app.js' });
+} catch (err) {
+  out.errors.push(String((err && err.message) || err));
+}
+
+let ticks = 0;
+const timer = setInterval(() => {
+  ticks += 1;
+  if (ticks < 8) return;
+  clearInterval(timer);
+  out.createdPiIds = createdIds.filter((e) => e.id && /^(pi-|view-project-ip)/.test(e.id)).map((e) => e.id);
+  const skel = els.get('pi-firstscreen-skeleton');
+  out.skeleton = skel ? { found: true, text: String(skel.textContent || '') } : { found: false, text: '' };
+  const steps = els.get('pi-steps');
+  out.steps = steps ? { found: true, childElementCount: steps.childElementCount } : { found: false };
+  out.warnings = warns.slice(0, 10);
+  console.log(JSON.stringify(out));
+  process.exit(0);
+}, 10);
+"""
+
+
+class ProjectIpFirstScreenBehaviourTest(unittest.TestCase):
+    """T17a 行为回归：后端不可用 + #pi-* 节点缺失时，首屏骨架仍然渲染出来。
+
+    用 Node 在最小 DOM stub 下真实执行整份 app.js：
+    * fetch 一律 reject（模拟后端未启动，探活必失败）；
+    * ``pi-steps`` / ``pi-scenes`` / ``pi-progress-stages`` / ``pi-result``
+      的 ``getElementById`` 一律返回 null（模拟 index.html 节点被裁剪/改名）；
+    * localStorage 里 studio-mode = ``project-ip``。
+
+    断言：无未处理拒绝、关键容器被惰性创建、步骤胶囊有内容（不是空白首屏）。
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.node = _node_path()
+        if not cls.node:
+            raise unittest.SkipTest("未找到 node，跳过 Project IP 首屏行为回归（需 Node 24）")
+        cls.result = cls._run()
+
+    @classmethod
+    def _run(cls) -> dict:
+        missing = ["pi-steps", "pi-scenes", "pi-scenes-empty", "pi-progress-stages", "pi-result"]
+        env = dict(
+            os.environ,
+            APP_JS_PATH=str(APP_JS),
+            MISSING_IDS=",".join(missing),
+        )
+        proc = subprocess.run(
+            [cls.node, "-e", _FIRSTSCREEN_PROBE_JS],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=env,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(
+                "node 执行 app.js 首屏探针失败：\n"
+                f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
+            )
+        lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+        if not lines:  # pragma: no cover
+            raise AssertionError(f"首屏探针无输出；stderr: {proc.stderr}")
+        return json.loads(lines[-1])
+
+    def test_no_top_level_error_when_pi_nodes_missing(self) -> None:
+        """#pi-* 节点缺失时顶层求值仍不得抛错。"""
+        self.assertEqual(
+            self.result.get("errors"), [],
+            msg=f"节点缺失导致 app.js 抛错：{self.result.get('errors')}",
+        )
+
+    def test_no_unhandled_rejection_when_backend_down(self) -> None:
+        """后端不可用（fetch reject）时不得留下未处理拒绝。"""
+        self.assertEqual(
+            self.result.get("rejections"), [],
+            msg=f"探活失败链路抛出了未处理拒绝：{self.result.get('rejections')}",
+        )
+
+    def test_missing_containers_are_lazily_created(self) -> None:
+        """缺失的 #pi-* 关键容器必须被 piEnsureContainer 现场造出来。"""
+        created = self.result.get("createdPiIds") or []
+        for node_id in ("pi-steps", "pi-scenes", "pi-progress-stages", "pi-result"):
+            self.assertIn(
+                node_id, created,
+                msg=f"缺失的 #{node_id} 没有被惰性创建；实际创建：{created}",
+            )
+
+    def test_first_screen_has_skeleton_content(self) -> None:
+        """首屏必须可见三步骨架 —— 步骤胶囊有内容（不是空白页）。"""
+        steps = self.result.get("steps") or {}
+        self.assertTrue(steps.get("found"), msg="首屏缺少 #pi-steps 步骤胶囊容器")
+        self.assertGreater(
+            steps.get("childElementCount", 0), 0,
+            msg="步骤胶囊容器是空的 —— 首屏仍是空白，骨架没有渲染出来",
+        )
+
+    def test_sources_contain_degraded_skeleton_message(self) -> None:
+        """若走了降级分支，骨架空态文案必须是可读中文（非空串）。"""
+        skeleton = self.result.get("skeleton") or {}
+        if skeleton.get("found"):  # 走了降级分支
+            text = (skeleton.get("text") or "").strip()
+            self.assertTrue(text, msg="降级骨架存在但文案为空 —— 用户仍看到空白")
+            self.assertRegex(text, r"[\u4e00-\u9fff]", msg="降级骨架文案必须是中文提示")
+
+
+_DEGRADED_SKELETON_PROBE_JS = r"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync(process.env.APP_JS_PATH, 'utf8');
+
+function makeEl(tag) {
+  const el = {
+    tagName: (tag || 'div').toUpperCase(), id: '', className: '', textContent: '',
+    innerHTML: '', value: '', hidden: false, disabled: false, checked: false, type: '',
+    style: {}, dataset: {}, files: null, parentElement: null, children: [], isConnected: true,
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
+    appendChild(c) { this.children.push(c); if (c) c.parentElement = this; return c; },
+    removeChild(c) { this.children = this.children.filter((x) => x !== c); return c; },
+    remove() {},
+    insertBefore(c, ref) {
+      const i = this.children.indexOf(ref);
+      if (i >= 0) this.children.splice(i, 0, c); else this.children.unshift(c);
+      if (c) c.parentElement = this;
+      return c;
+    },
+    addEventListener() {}, removeEventListener() {}, dispatchEvent() { return true; },
+    querySelector() { return null; }, querySelectorAll() { return []; }, closest() { return null; },
+    focus() {}, click() {}, contains() { return false; },
+    get firstChild() { return this.children[0] || null; },
+    get childElementCount() { return this.children.length; },
+    getBoundingClientRect() { return { top: 0, left: 0, width: 0, height: 0 }; },
+    scrollIntoView() {},
+  };
+  return el;
+}
+
+// 关键：模拟真实 index.html —— #view-project-ip 里本来就挂着 #pi-steps 子节点。
+const els = new Map();
+const view = makeEl('section'); view.id = 'view-project-ip';
+const steps = makeEl('div'); steps.id = 'pi-steps';
+view.appendChild(steps);
+els.set('view-project-ip', view);
+els.set('pi-steps', steps);
+
+const documentStub = {
+  readyState: 'complete', head: makeEl('head'), body: makeEl('body'), documentElement: makeEl('html'),
+  getElementById(id) {
+    if (!id) return null;
+    if (els.has(id)) return els.get(id);
+    const el = makeEl('div');
+    el.id = id;
+    els.set(id, el);
+    return el;
+  },
+  createElement(tag) {
+    const e = makeEl(tag);
+    let _id = '';
+    Object.defineProperty(e, 'id', {
+      get() { return _id; },
+      set(v) { _id = v; if (v) els.set(v, e); },
+      enumerable: true, configurable: true,
+    });
+    return e;
+  },
+  createTextNode: (t) => ({ nodeValue: t }),
+  querySelector() { return null; }, querySelectorAll() { return []; },
+  addEventListener() {}, removeEventListener() {},
+};
+documentStub.documentElement.appendChild(documentStub.body);
+
+const warns = [];
+const consoleProxy = {
+  log() {},
+  warn: (...a) => warns.push(String(a.join(' '))),
+  error: (...a) => warns.push(String(a.join(' '))),
+};
+
+const sandbox = {
+  console: consoleProxy, document: documentStub,
+  navigator: { userAgent: 'node', clipboard: { writeText: async () => {} } },
+  location: { href: 'http://127.0.0.1:8888/', origin: 'http://127.0.0.1:8888', search: '', pathname: '/', hash: '' },
+  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  fetch: () => Promise.reject(new Error('ECONNREFUSED')),
+  setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+  requestAnimationFrame: () => 0, cancelAnimationFrame: () => {},
+  addEventListener() {}, removeEventListener() {},
+  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  URL: { createObjectURL: () => 'blob:x', revokeObjectURL() {} },
+  alert() {}, confirm: () => true, prompt: () => '',
+  Headers: class {}, FormData: class {}, Event: class {}, CustomEvent: class {}, ErrorEvent: class {},
+};
+sandbox.window = sandbox; sandbox.self = sandbox; sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(code, sandbox, { filename: 'app.js' });
+
+const out = { errors: [], res: null, skeleton: { found: false, text: '', inView: false }, viewChildren: [] };
+try {
+  // 视图里已有 #pi-steps 子节点（childElementCount > 0）时强制走降级分支：
+  // 让内部渲染体抛错 → piBootFirstScreen 的 catch 必须把骨架空态写进视图。
+  out.res = vm.runInContext(`
+    piBootFirstScreen._rendered = false;
+    piBootFirstScreen._renderError = '';
+    piBootFirstScreenInner = function () { throw new Error('模拟首屏渲染失败'); };
+    JSON.stringify(piBootFirstScreen());
+  `, sandbox);
+} catch (err) {
+  out.errors.push(String((err && err.message) || err));
+}
+out.res = JSON.parse(out.res || 'null');
+const skel = els.get('pi-firstscreen-skeleton');
+if (skel) {
+  out.skeleton = {
+    found: true,
+    text: String(skel.textContent || ''),
+    inView: view.children.indexOf(skel) >= 0,
+  };
+}
+out.viewChildren = view.children.length;
+out.warnings = warns.slice(0, 5);
+console.log(JSON.stringify(out));
+"""
+
+
+class ProjectIpDegradedSkeletonWithChildrenTest(unittest.TestCase):
+    """T17a 打回项回归：#view-project-ip 已有子节点时，降级路径仍必须写入骨架空态文案。
+
+    打回缺陷：``piEnsureFirstScreenSkeleton()`` 见到 ``childElementCount > 0`` 就
+    ``return null``，而真实 index.html 的 ``#view-project-ip`` 本来就含 ``#pi-steps``
+    等节点 —— 于是降级文案永远写不进视图，页面仍是空白。
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.node = _node_path()
+        if not cls.node:
+            raise unittest.SkipTest("未找到 node，跳过降级骨架回归（需 Node 24）")
+        env = dict(os.environ, APP_JS_PATH=str(APP_JS))
+        proc = subprocess.run(
+            [cls.node, "-e", _DEGRADED_SKELETON_PROBE_JS],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=env,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(
+                "node 执行降级骨架探针失败：\n"
+                f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
+            )
+        lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+        if not lines:  # pragma: no cover
+            raise AssertionError(f"降级骨架探针无输出；stderr: {proc.stderr}")
+        cls.result = json.loads(lines[-1])
+
+    def test_degraded_branch_is_taken(self) -> None:
+        """渲染体抛错时必须进入降级分支（ok:false / degraded:true）。"""
+        res = self.result.get("res") or {}
+        self.assertFalse(res.get("ok"), msg=f"未进入降级分支：{res}")
+        self.assertTrue(res.get("degraded"), msg=f"降级标记缺失：{res}")
+
+    def test_skeleton_rendered_inside_view_when_view_has_children(self) -> None:
+        """视图已有子节点时，骨架空态必须仍然出现在视图内。"""
+        skeleton = self.result.get("skeleton") or {}
+        self.assertTrue(
+            skeleton.get("found"),
+            msg="视图已有子节点时骨架空态没被创建 —— 降级提示缺失，页面仍空白",
+        )
+        self.assertTrue(
+            skeleton.get("inView"),
+            msg="骨架空态存在但没挂进 #view-project-ip —— 用户看不到降级提示",
+        )
+
+    def test_degraded_skeleton_message_is_readable_chinese(self) -> None:
+        """降级骨架文案必须是可读中文（非空串）。"""
+        text = (self.result.get("skeleton") or {}).get("text", "").strip()
+        self.assertTrue(text, msg="降级骨架文案为空 —— 用户仍看到空白")
+        self.assertRegex(text, r"[\u4e00-\u9fff]", msg="降级骨架文案必须是中文提示")
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(unittest.main())

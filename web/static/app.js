@@ -247,6 +247,45 @@ function piInstallFatalErrorFallback() {
   });
 }
 
+// ── 模块级延后调用队列（TDZ 防回归）──────────────────────────────────────────
+//
+// 背景：本文件有若干「声明 + 立刻在模块顶层调用」的绑定入口（bindIpProfileModal /
+// bindIpProfileAvatar / ipWrapModalOpen / …）。这些入口会同步读取**后面**才求值的
+// 模块级 `const`（如 `IP_PROFILE_FIELD_ERRORS`、`ipAvatarState`、
+// `IP_AVATAR_PLACEHOLDER_SRC`），于是页面一加载就抛：
+//
+//     Uncaught ReferenceError: Cannot access 'IP_PROFILE_FIELD_ERRORS'
+//     before initialization
+//         at ipEnsureProfileModal (...)
+//
+// 修复：所有这类入口一律先登记进本队列，等文件最末尾（全部 const/let 求值完毕）
+// 再统一 flush。语义等价（仍是同步调用、仍幂等），但对声明顺序零依赖。
+
+/** @type {Array<() => void>} 待执行的模块级绑定入口。 */
+const piDeferredBindings = [];
+
+/** 登记一个「所有模块级 const/let 求值之后」才允许执行的入口。幂等。 */
+function piDeferUntilDeclarations(fn) {
+  if (typeof fn !== 'function') return;
+  if (piDeferredBindings.includes(fn)) return;
+  piDeferredBindings.push(fn);
+}
+
+/** 依次执行已登记的入口；单个入口抛错只影响自身（不连坐其余绑定）。 */
+function piRunDeferredBindings() {
+  const pending = piDeferredBindings.splice(0, piDeferredBindings.length);
+  pending.forEach((fn) => {
+    try {
+      fn();
+    } catch (err) {
+      // 任何单个绑定失败都要可读地留痕，但不能阻塞页面其余初始化。
+      try {
+        piDomWarn(`初始化绑定失败（${fn.name || 'anonymous'}）：${err && err.message}`);
+      } catch (ignored) { /* 兜底自身绝不再抛 */ }
+    }
+  });
+}
+
 // 尽早注册：紧随兜底实现定义之后立刻挂载，早于其余模块级副作用与 boot()，
 // 保证后续初始化阶段的未捕获异常都能渲染成可读提示而不是静默空白。
 piInstallFatalErrorFallback();
@@ -2312,6 +2351,193 @@ function piRenderWorkflowShell() {
 function piWorkflowShellReport() {
   return PI_REQUIRED_CONTAINER_IDS.map((id) => ({ id, present: Boolean(piSafeNode(id)) }));
 }
+
+// ── Project IP：首屏渲染入口（T17a）─────────────────────────────────────────
+//
+// 症状：Project IP 模式首屏渲染为空白。根因有两条：
+//   1. boot() 里探活失败直接 `return`，首屏工作流渲染彻底没被触发（探活早退，
+//      「重试成功」也只是半恢复 —— 首屏加载器从不重放）。修复留 T17b；
+//   2. 首屏渲染入口本身没有「四件套」防御：一旦 index.html 的某个 #pi-* 节点被
+//      裁剪/改名，getElementById(...).xxx 直接 throw，异常顺着 boot() 链路冒泡，
+//      被全局 error / unhandledrejection 兜底接住 —— 页面只剩一条错误条，
+//      三步工作流骨架整体不见，用户看到的就是「空白首屏」。
+//
+// 本段只处理「首屏渲染入口本身」，按四件套实现：
+//   (1) piSafeNode 探测关键节点（#pi-steps / #pi-scenes / #pi-progress-stages …）
+//   (2) 缺失时 piEnsureContainer 幂等懒建骨架（childElementCount 幂等判断）
+//   (3) 入口函数外层 try 包裹（任何异常都不外泄到 boot）
+//   (4) 异常时渲染骨架空态（可读中文文案 + 重试提示），绝不输出纯白页
+//
+// 关键约束：首屏渲染不得依赖后端在线 —— 探活之前的同步路径就要把骨架画出来。
+
+/** 首屏必须可见的关键节点 id（缺失即懒建，绝不静默跳过）。 */
+const PI_FIRST_SCREEN_NODE_IDS = [
+  'view-project-ip',
+  'pi-steps',
+  'pi-step-import',
+  'pi-step-scenes',
+  'pi-step-render',
+  'pi-scenes',
+  'pi-progress-stages',
+  'pi-result',
+];
+
+/** 首屏骨架空态的容器 id（异常兜底文案就写在这块里）。 */
+const PI_FIRST_SCREEN_SKELETON_ID = 'pi-firstscreen-skeleton';
+
+/** 首屏骨架空态文案（异常时保证用户看到的不是空白）。 */
+const PI_FIRST_SCREEN_SKELETON_TEXT =
+  '三步工作流骨架正在初始化…若长时间停留在本提示，请刷新页面重试（若仍空白，请检查浏览器控制台报错）。';
+
+/**
+ * 首屏骨架空态渲染：保证 #view-project-ip 里至少有一块可读文案。
+ * 幂等：容器已有内容时不再叠加骨架，避免模式反复切换把骨架堆叠起来。
+ * @returns {Element|null} 骨架节点（已存在或新建），造不出来返回 null
+ */
+function piEnsureFirstScreenSkeleton() {
+  const view = piEnsureViewRoot();
+  if (!view) return null;
+  const existing = piSafeNode(PI_FIRST_SCREEN_SKELETON_ID);
+  if (existing) {
+    // 幂等复用：但若这块骨架已被登记成节点却没挂进视图（游离节点），必须补挂
+    // —— 否则「视图内出现骨架空态文案」在真实页面上仍不成立。
+    try {
+      if (existing.parentElement !== view) view.insertBefore(existing, view.firstChild);
+    } catch (mountErr) {
+      /* 补挂失败不阻断：调用方仍能往 existing 写文案 */
+    }
+    return existing;
+  }
+  // 幂等：视图里已经有实质内容（#pi-steps / #pi-scenes 等，index.html 本就带）
+  // 也不能提前放弃 —— 否则异常降级路径的骨架空态文案写不进视图，页面仍空白。
+  const build = () => piEnsureContainer(PI_FIRST_SCREEN_SKELETON_ID, {
+    host: view,
+    className: 'pi-firstscreen-skeleton empty-state',
+    tag: 'div',
+  });
+  try {
+    if (view.childElementCount > 0) {
+      // 已有其它子节点：骨架空态仍需显式可见，挂到视图最前面作为降级提示
+      // （不覆盖已有节点）。文案由调用方随后写入。
+      const box = build();
+      if (box) {
+        try {
+          if (box.parentElement !== view) view.insertBefore(box, view.firstChild);
+        } catch (dupErr) {
+          /* 已在视图内：位置无关紧要，用户能看见即可 */
+        }
+      }
+      return box;
+    }
+  } catch (err) {
+    /* childElementCount 读不到：按「没有内容」处理，继续走默认路径造骨架 */
+  }
+  return build();
+}
+
+/** 往骨架空态写入文案（幂等，且绝不再抛错）。 */
+function piWriteFirstScreenSkeletonMessage(message) {
+  const box = piEnsureFirstScreenSkeleton();
+  if (!box) return null;
+  try {
+    if (box.textContent && box.textContent.trim()) return box;
+    box.textContent = piText(message).trim() || PI_FIRST_SCREEN_SKELETON_TEXT;
+  } catch (err) {
+    /* 文案写不进去也不阻断首屏其余渲染 */
+  }
+  return box;
+}
+
+/**
+ * 首屏节点体检 + 幂等懒建：逐个 piSafeNode 探测，缺失就用 piEnsureContainer 造。
+ * 单个节点失败绝不影响其余节点（每个节点独立 try）。
+ * @returns {{present: string[], created: string[], missing: string[]}}
+ */
+function piEnsureFirstScreenNodes() {
+  const present = [];
+  const created = [];
+  const missing = [];
+  PI_FIRST_SCREEN_NODE_IDS.forEach((id) => {
+    try {
+      if (id === 'view-project-ip') {
+        // 视图根走专用惰性创建（含 section + hidden 语义），失败则记为缺失。
+        const view = piEnsureViewRoot();
+        (view ? present : missing).push(id);
+        return;
+      }
+      if (piSafeNode(id)) {
+        present.push(id);
+        return;
+      }
+      const node = piEnsureContainer(id);
+      (node ? created : missing).push(id);
+    } catch (err) {
+      missing.push(id);
+    }
+  });
+  return { present, created, missing };
+}
+
+/**
+ * 入口的「真实实现体」：体检节点 → 渲染三步骨架 → 补骨架空态文案。
+ * 被 piBootFirstScreen 的 try 包裹，异常一律由外层兜底成骨架空态。
+ * @returns {{nodes: object, shell: object|null}}
+ */
+function piBootFirstScreenInner() {
+  const nodes = piEnsureFirstScreenNodes();
+  // 三步渲染外壳（步骤胶囊 / 分镜区 / 渲染区）——每步内部再独立 try。
+  const shell = piRenderWorkflowShell();
+  // 若三步骨架都没画出东西（例如容器造不出来），至少落一块可读空态。
+  const hasShellContent = Boolean(
+    shell && ((shell.steps && shell.steps.childElementCount > 0)
+      || (shell.scenes && shell.scenes.childElementCount > 0)),
+  );
+  if (!hasShellContent) piWriteFirstScreenSkeletonMessage(PI_FIRST_SCREEN_SKELETON_TEXT);
+  return { nodes, shell };
+}
+
+/**
+ * Project IP 首屏渲染入口（T17a）：三步工作流骨架的首屏可见性由这里保证。
+ *
+ * 幂等：重复调用不会堆叠骨架（_rendered 标记 + 容器 childElementCount 判断）。
+ * 不依赖后端在线：纯同步渲染，探活之前就能把三步工作流骨架画出来。
+ * 外层 try 包裹：任何异常都被捕获并降级成骨架空态（绝不纯白，也不外泄给
+ * 全局 error / unhandledrejection 兜底 —— 那会让用户只看到一条错误条）。
+ * @returns {{ok: boolean, degraded: boolean, error?: string}}
+ */
+function piBootFirstScreen() {
+  if (piBootFirstScreen._rendered) {
+    // 已渲染过：只做一次幂等补齐（节点被外部移除时补回来），不重复写骨架。
+    try {
+      piEnsureFirstScreenNodes();
+    } catch (err) {
+      /* 幂等补齐失败不改变已渲染状态 */
+    }
+    return { ok: true, degraded: false };
+  }
+  try {
+    piBootFirstScreenInner();
+    piBootFirstScreen._rendered = true;
+    return { ok: true, degraded: false };
+  } catch (err) {
+    // 兜底：渲染骨架空态而不是让页面空白，并留痕（不重新抛，避免打断 boot）。
+    const message = err && err.message ? err.message : String(err);
+    piBootFirstScreen._renderError = message;
+    try {
+      piWriteFirstScreenSkeletonMessage(
+        `首屏骨架渲染降级：${message} —— 可先刷新页面重试，三步工作流将自动补齐。`,
+      );
+    } catch (ignored) {
+      /* 兜底渲染本身绝不再抛，否则会再次触发全局 error 形成死循环 */
+    }
+    try {
+      piDomWarn(`Project IP 首屏渲染降级为骨架空态：${message}`);
+    } catch (ignored) {
+      /* 提示失败不影响降级结果 */
+    }
+    return { ok: false, degraded: true, error: message };
+  }
+}
 // ── Project IP：步骤 2 分镜卡片渲染 / 编辑 / 单幕重生成（T13b）──────────────
 
 /** 取字符串字段的安全文本（null/undefined/对象一律收敛成空串）。 */
@@ -3573,9 +3799,20 @@ async function apiProbeHealth() {
 }
 
 // ── Boot ─────────────────────────────────────────────────────────────────────
+//
+// 注意：boot() 的调用点必须留在文件最末尾（见文件底部的 `boot();`）。
+// 本文件中 IP 档案弹窗（T13d1a）以及头像 / 声纹 / Key 配置等模块的 `const`
+// 声明都排在 bindEvents() 之后，而 bindEvents() 会同步调用
+// bindIpProfileModal() → ipEnsureProfileModal()。若在这些声明之前就调用
+// boot()，就会踩进 TDZ 抛
+// 「Cannot access 'IP_PROFILE_FIELD_ERRORS' before initialization」。
 
 async function boot() {
   bindEvents();
+  // T17a：首屏骨架先行 —— 纯同步渲染、不依赖后端在线。
+  // 探活早退（下面 `return`）会把后续所有首屏加载器跳过，因此三步工作流骨架
+  // 必须在探活之前就画出来，否则「后端未启动」时 Project IP 首屏就是纯白页。
+  piBootFirstScreen();
   // 探活先行：后端未启动时立刻显示 #backendBanner 启动指引，而不是静默空白。
   const health = await apiProbeHealth();
   if (!health) {
@@ -3593,8 +3830,6 @@ async function boot() {
     loadRenders(),
   ]);
 }
-
-boot();
 
 // ── IP 档案弹窗：列表 / 表单 CRUD / 422 字段级错误（T13d1a）───────────────────
 //
@@ -4087,7 +4322,7 @@ function bindIpProfileModal() {
   ipSyncProfileFormMeta();
 }
 
-bindIpProfileModal();
+piDeferUntilDeclarations(bindIpProfileModal);
 
 // ── IP 档案头像上传与预览（T13d1b）───────────────────────────────────────────
 //
@@ -4444,7 +4679,7 @@ function bindIpProfileAvatar() {
   ipSyncAvatarPreview(null);
 }
 
-bindIpProfileAvatar();
+piDeferUntilDeclarations(bindIpProfileAvatar);
 
 // 头像预览随「切换 / 清空档案」联动：这里用包装（wrap）而不是改 T13d1a 的函数体，
 // 保证 T13d1a 的保存 / 删除 / 错误渲染逻辑一行不动。
@@ -4481,7 +4716,7 @@ function ipWrapProfileFormSync() {
   }
 }
 
-ipWrapProfileFormSync();
+piDeferUntilDeclarations(ipWrapProfileFormSync);
 
 // 打开弹窗后也同步一次头像预览（既有 ipOpenProfileModal 同样用包装方式挂尾钩子）。
 function ipWrapModalOpen() {
@@ -4497,7 +4732,7 @@ function ipWrapModalOpen() {
   };
 }
 
-ipWrapModalOpen();
+piDeferUntilDeclarations(ipWrapModalOpen);
 
 // ── Edge-TTS 显式回退开关（T13d2b）───────────────────────────────────────────
 //
@@ -4786,7 +5021,7 @@ function bindProjectIpEdgeTtsFallback() {
   if (select) select.addEventListener('change', () => piEdgeTtsSyncHint());
 }
 
-bindProjectIpEdgeTtsFallback();
+piDeferUntilDeclarations(bindProjectIpEdgeTtsFallback);
 
 /**
  * 提交前的硬门禁：未勾选 Edge-TTS 且档案没有「实际克隆成功的 provider」时，
@@ -4852,7 +5087,7 @@ function piEdgeTtsApplySubmitGuard() {
   }
 }
 
-piEdgeTtsApplySubmitGuard();
+piDeferUntilDeclarations(piEdgeTtsApplySubmitGuard);
 
 // ── 云端声纹 Key 配置状态展示（T16b-1）───────────────────────────────────────
 //
@@ -5264,4 +5499,10 @@ function vkWrapModalOpen() {
   };
 }
 
-vkWrapModalOpen();
+piDeferUntilDeclarations(vkWrapModalOpen);
+
+// ── 启动（必须位于所有模块级 const/let 声明之后，避免 TDZ）────────────────────
+// 先把延后的模块级绑定入口跑完（此刻所有 const/let 均已求值，绝无 TDZ），
+// 再进 boot()。顺序很重要：boot() → bindEvents() 依赖这些绑定已就位。
+piRunDeferredBindings();
+boot();
