@@ -2538,6 +2538,43 @@ function piBootFirstScreen() {
     return { ok: false, degraded: true, error: message };
   }
 }
+
+/**
+ * Project IP 首屏加载器重放（T17b）：探活失败早退后，恢复成功时补齐首屏。
+ *
+ * 背景：`boot()` 里探活失败会直接 `return`，把后续所有首屏加载器都跳过。
+ * 首屏骨架虽已在探活之前同步画过，但「后端不可用」期间的提示仍留在页面上，
+ * 因此恢复成功时必须重放一次首屏加载器，否则用户看到的是「半恢复空页」：
+ * 横幅消失了，页面却还是空壳。
+ *
+ * 幂等：内部调用的 `piBootFirstScreen()` 自带 `_rendered` 标记与
+ * `childElementCount` 判断，重复触发不会叠加骨架、不会重复渲染。
+ * 外层 try 包裹：重放失败也不得打断恢复流程（横幅已收起，不能再抛错）。
+ * @returns {{replayed: boolean, ok: boolean, degraded: boolean}}
+ */
+function piReplayFirstScreenLoader() {
+  let result = { ok: true, degraded: false };
+  try {
+    // 幂等重放：已渲染过时 piBootFirstScreen 只做节点补齐，不重复写骨架。
+    if (typeof piBootFirstScreen === 'function') {
+      result = piBootFirstScreen() || result;
+    }
+    // 骨架空态若文本为空，恢复后补一条可读提示，避免用户误以为还在加载。
+    const skeleton = piSafeNode(PI_FIRST_SCREEN_SKELETON_ID);
+    if (skeleton && !(skeleton.textContent || '').trim()) {
+      piWriteFirstScreenSkeletonMessage(PI_FIRST_SCREEN_SKELETON_TEXT);
+    }
+  } catch (err) {
+    const message = err && err.message ? err.message : String(err);
+    result = { ok: false, degraded: true, error: message };
+    try {
+      piDomWarn(`探活恢复后首屏加载器重放失败：${message}`);
+    } catch (ignored) {
+      /* 提示失败不影响恢复流程 */
+    }
+  }
+  return { replayed: true, ok: Boolean(result.ok), degraded: Boolean(result.degraded) };
+}
 // ── Project IP：步骤 2 分镜卡片渲染 / 编辑 / 单幕重生成（T13b）──────────────
 
 /** 取字符串字段的安全文本（null/undefined/对象一律收敛成空串）。 */
@@ -3748,8 +3785,10 @@ function backendBannerEnsure() {
       retry.disabled = true;
       const health = await apiProbeHealth();
       if (health) {
-        // 后端恢复：横幅已被移除，补齐首屏数据。
-        if (typeof loadHealth === 'function') await loadHealth();
+        // T17b：后端恢复 —— 横幅已被移除，必须重放被探活早退跳过的首屏加载器，
+        // 否则用户看到的是「半恢复空页」（横幅没了，三步工作流依旧空白）。
+        // 重放统一收口在 backendRecoverFirstScreenLoaders 里（幂等，不重复渲染）。
+        await backendRecoverFirstScreenLoaders();
       } else if (retry.isConnected) {
         retry.disabled = false;
       }
@@ -3769,6 +3808,48 @@ function backendBannerHide() {
   backendReachable = true;
   const banner = document.getElementById(BACKEND_BANNER_ID);
   if (banner) banner.remove();
+}
+
+/**
+ * 探活恢复后的首屏补载（T17b）：重放首屏加载器 + 补拉首屏数据。
+ *
+ * `boot()` 探活失败会直接早退，跳过 `loadHealth/loadThemes/...` 一整组加载器。
+ * 恢复成功后必须把这一步补上，并且**先**重放 Project IP 首屏加载器
+ * （`piReplayFirstScreenLoader`，幂等），保证三步工作流骨架与提示文案可见。
+ * 每个加载器独立 try：单个接口失败不影响其余首屏区域的恢复。
+ * @returns {Promise<{replayed: boolean}>}
+ */
+async function backendRecoverFirstScreenLoaders() {
+  let replay = { replayed: false };
+  try {
+    if (typeof piReplayFirstScreenLoader === 'function') replay = piReplayFirstScreenLoader();
+  } catch (err) {
+    /* 重放本身已自带 try；这里再兜一层，恢复流程绝不因首屏渲染中断 */
+  }
+  const loaders = [
+    ['loadHealth', loadHealth],
+    ['loadThemes', loadThemes],
+    ['loadBgms', loadBgms],
+    ['loadTemplates', loadTemplates],
+    ['loadSkills', loadSkills],
+    ['loadJobs', loadJobs],
+    ['loadRenders', loadRenders],
+  ];
+  for (const [name, fn] of loaders) {
+    if (typeof fn !== 'function') continue;
+    try {
+      await fn();
+    } catch (err) {
+      // 单个加载器失败不阻断其余区域（横幅已收起，静默留痕即可）。
+      // 提示自身也要 try：piDomWarn 若抛错会打断整个恢复循环。
+      try {
+        piDomWarn(`探活恢复后首屏加载器 ${name} 失败：${err && err.message ? err.message : err}`);
+      } catch (ignored) {
+        /* 提示失败不影响其余加载器补载 */
+      }
+    }
+  }
+  return replay;
 }
 
 /**
@@ -3817,7 +3898,12 @@ async function boot() {
   const health = await apiProbeHealth();
   if (!health) {
     const pills = document.getElementById('healthPills');
-    if (pills) pills.innerHTML = '<span class="pill pill-warn">服务连接异常</span>';
+    // T17b：早退分支保留可执行指引（点顶栏横幅「重新检测」或运行 start_web.sh）。
+    // 恢复成功时 backendBannerRetry 会调 backendRecoverFirstScreenLoaders()
+    // 重放首屏加载器（含 Project IP 首屏渲染），并让 loadHealth 覆盖这行提示。
+    if (pills) {
+      pills.innerHTML = '<span class="pill pill-warn">服务连接异常 · 点击上方横幅「重新检测」</span>';
+    }
     return;
   }
   await Promise.all([

@@ -22,6 +22,8 @@ import asyncio
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -3488,7 +3490,11 @@ class VoiceKeyPanelStructureTest(unittest.TestCase):
     # ------------------------------------------------------------------ #
     def test_modal_open_wrap_hook_auto_refreshes(self) -> None:
         self.assertIn("function vkWrapModalOpen()", self.source, "缺少弹窗打开 wrap 钩子函数")
-        self.assertIn("vkWrapModalOpen();", self.source, "wrap 钩子未被调用（打开弹窗不会自动刷新）")
+        self.assertIn(
+            "piDeferUntilDeclarations(vkWrapModalOpen);",
+            self.source,
+            "wrap 钩子未被调用（打开弹窗不会自动刷新）",
+        )
         body = self._function_body("function vkWrapModalOpen()")
         self.assertIn("ipOpenProfileModal", body, "wrap 钩子必须挂到既有 ipOpenProfileModal 上")
         self.assertIn("vkRefreshKeyStatusOnOpen()", body, "wrap 尾钩子应调用自动刷新")
@@ -3734,6 +3740,416 @@ class VoiceKeySaveInteractionTest(VoiceKeyPanelStructureTest):
             "pi-voice-key-input",
             styles_css,
             "styles.css 不应新增 pi-voice-key-input 规则（T16b-2 边界：零改动 CSS）",
+        )
+
+
+class HealthProbeRecoveryReplayTest(unittest.TestCase):
+    """T17b 静态结构回归：探活失败早退后，恢复路径必须重放 Project IP 首屏加载器。
+
+    只读 ``app.js`` 源码做结构断言（不执行 JS、不依赖浏览器）：
+
+    * ``piReplayFirstScreenLoader()`` 存在，且幂等（内部复用 ``piBootFirstScreen()``
+      的 ``_rendered`` 标记 + ``childElementCount`` 判断，不重复渲染骨架）；
+    * 探活恢复成功的回调（``#backendBannerRetry`` 点击）必须引用首屏加载器重放入口，
+      否则「重试成功」只是半恢复，用户仍看到空白三步工作流；
+    * 重放必须发生在首屏数据补载之前（先画骨架，再拉数据）。
+    """
+
+    APP_JS = WEB_DIR / "static" / "app.js"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.source = cls.APP_JS.read_text(encoding="utf-8")
+
+    # ---------------------------------------------------------------- #
+    # 辅助：按大括号配平抽函数体（与其它结构测试保持同款做法）
+    # ---------------------------------------------------------------- #
+    def _function_body(self, signature: str) -> str:
+        """抽出 ``<signature> { ... }`` 的函数体；找不到直接 fail。"""
+        start_at = self.source.find(signature)
+        if start_at == -1:
+            raise AssertionError(f"app.js 里找不到：{signature}")
+        open_at = self.source.index("{", start_at + len(signature) - 1)
+        depth = 0
+        for idx in range(open_at, len(self.source)):
+            ch = self.source[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return self.source[open_at:idx + 1]
+        raise AssertionError(f"{signature} 的大括号没有配平")
+
+    # ---------------------------------------------------------------- #
+    # 1. 重放函数存在 + 幂等 + 自带 try 兜底
+    # ---------------------------------------------------------------- #
+    def test_replay_loader_function_exists(self) -> None:
+        self.assertIn("function piReplayFirstScreenLoader()", self.source)
+
+    def test_replay_loader_is_idempotent_via_first_screen_entry(self) -> None:
+        """重放必须复用 piBootFirstScreen()（其自带 _rendered / childElementCount 幂等）。"""
+        body = self._function_body("function piReplayFirstScreenLoader()")
+        self.assertIn("piBootFirstScreen()", body, "重放必须复用首屏渲染入口，才能保证幂等不重复渲染")
+        self.assertNotIn("createElement", body, "重放不得自造节点 —— 骨架创建一律走 piBootFirstScreen 幂等路径")
+
+    def test_replay_loader_is_try_wrapped(self) -> None:
+        """重放失败不得打断恢复流程（横幅已收起，不能再抛错）。"""
+        body = self._function_body("function piReplayFirstScreenLoader()")
+        self.assertIn("try {", body)
+        self.assertIn("} catch (err) {", body)
+        self.assertNotIn("throw err", body)
+
+    # ---------------------------------------------------------------- #
+    # 2. 探活恢复成功回调必须引用首屏加载器重放
+    # ---------------------------------------------------------------- #
+    def test_health_recovery_callback_references_first_screen_loader(self) -> None:
+        """#backendBannerRetry 的恢复回调必须调用首屏加载器重放（T17b 核心断言）。"""
+        ensure_body = self._function_body("function backendBannerEnsure()")
+        marker = "retry.addEventListener('click', async () =>"
+        retry_at = ensure_body.find(marker)
+        self.assertGreater(retry_at, -1, "backendBannerEnsure() 里找不到 #backendBannerRetry 的点击回调")
+        retry_body = ensure_body[retry_at:]
+        self.assertIn("apiProbeHealth()", retry_body, "恢复回调必须先重新探活")
+        self.assertIn(
+            "backendRecoverFirstScreenLoaders()",
+            retry_body,
+            "探活恢复成功后必须重放首屏加载器，否则保持『半恢复空页』",
+        )
+        self.assertNotIn(
+            "retry.disabled = true;\n      const health = await apiProbeHealth();\n      if (health) {\n        // 后端恢复",
+            retry_body,
+            "旧的『只补 loadHealth』恢复分支必须已被替换",
+        )
+
+    def test_recovery_helper_replays_before_loading_data(self) -> None:
+        """补载助手必须先重放首屏加载器（画骨架），再补拉首屏数据。"""
+        body = self._function_body("async function backendRecoverFirstScreenLoaders()")
+        replay_at = body.find("piReplayFirstScreenLoader()")
+        first_loader_at = body.find("await fn();")
+        self.assertGreater(replay_at, -1, "补载助手必须调用 piReplayFirstScreenLoader()")
+        self.assertGreater(first_loader_at, -1, "补载助手必须逐个重放首屏加载器")
+        self.assertLess(replay_at, first_loader_at, "首屏加载器重放必须先于数据补载")
+
+    def test_recovery_helper_replays_all_skipped_boot_loaders(self) -> None:
+        """boot() 早退跳过的加载器，恢复时必须逐个补回来（不能只补 loadHealth）。"""
+        helper_body = self._function_body("async function backendRecoverFirstScreenLoaders()")
+        for loader in (
+            "loadHealth",
+            "loadThemes",
+            "loadBgms",
+            "loadTemplates",
+            "loadSkills",
+            "loadJobs",
+            "loadRenders",
+        ):
+            self.assertIn(loader, helper_body, f"恢复补载缺少 {loader}(...)，该首屏区域会保持空白")
+
+    def test_recovery_helper_isolates_loader_failures(self) -> None:
+        """单个加载器失败不得打断其余首屏区域恢复。"""
+        body = self._function_body("async function backendRecoverFirstScreenLoaders()")
+        self.assertIn("} catch (err) {", body)
+        self.assertIn("piDomWarn(", body, "加载器失败需留痕（piDomWarn 多级降级提示）")
+
+    # ---------------------------------------------------------------- #
+    # 3. 探活早退分支仍保留可执行提示（不静默降级）
+    # ---------------------------------------------------------------- #
+    def test_boot_early_return_branch_has_actionable_hint(self) -> None:
+        """探活失败早退分支必须给出可执行指引，且提示可被恢复后的 loadHealth 覆盖。"""
+        boot_body = self._function_body("async function boot()")
+        self.assertIn("if (!health) {", boot_body)
+        self.assertIn("重新检测", boot_body, "早退分支应指引用户点横幅『重新检测』")
+        self.assertIn("return;", boot_body, "探活失败必须早退（不带着不可用的后端继续拉数据）")
+
+    def test_first_screen_still_renders_before_probe(self) -> None:
+        """回归：首屏骨架仍在探活之前渲染（T17a 结论不得被 T17b 改坏）。"""
+        boot_body = self._function_body("async function boot()")
+        self.assertGreater(boot_body.find("piBootFirstScreen()"), -1)
+        self.assertLess(
+            boot_body.find("piBootFirstScreen()"),
+            boot_body.find("apiProbeHealth()"),
+            "piBootFirstScreen() 必须在 apiProbeHealth() 之前（不依赖后端在线）",
+        )
+
+
+_HEALTH_RECOVERY_PROBE_JS = r"""
+// 行为回归：后端先不可用（fetch reject）→ boot() 探活失败早退 →
+// 点横幅「重新检测」且后端恢复 → 首屏加载器必须重放，三步骨架可见且幂等。
+const fs = require('fs');
+const vm = require('vm');
+
+const code = fs.readFileSync(process.env.APP_JS_PATH, 'utf8');
+
+function makeEl(tag) {
+  const el = {
+    tagName: (tag || 'div').toUpperCase(), id: '', className: '', textContent: '',
+    innerHTML: '', value: '', hidden: false, disabled: false, checked: false, type: '',
+    style: {}, dataset: {}, files: null, parentElement: null, children: [], isConnected: true,
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    setAttribute() {}, getAttribute() { return null; }, removeAttribute() {},
+    appendChild(c) { this.children.push(c); if (c) c.parentElement = this; return c; },
+    removeChild(c) { this.children = this.children.filter((x) => x !== c); return c; },
+    remove() { this.isConnected = false; },
+    insertBefore(c, ref) {
+      const i = this.children.indexOf(ref);
+      if (i >= 0) this.children.splice(i, 0, c); else this.children.unshift(c);
+      if (c) c.parentElement = this;
+      return c;
+    },
+    addEventListener(type, fn) {
+      // 注意：必须把新对象写回 this._listeners，否则监听丢失（(this._listeners || {}) = {} 是临时值）。
+      if (!this._listeners) this._listeners = {};
+      this._listeners[type] = fn;
+    },
+    removeEventListener() {},
+    dispatchEvent() { return true; },
+    querySelector(sel) {
+      // innerHTML 不是真 DOM：按 id 选择器现场造/复用节点（真实页面里由 innerHTML 得到）。
+      if (sel && sel.startsWith('#')) {
+        const id = sel.slice(1);
+        if (els.has(id)) return els.get(id);
+        const e = makeEl('button');
+        e.id = id;
+        els.set(id, e);
+        return e;
+      }
+      return null;
+    },
+    querySelectorAll() { return []; }, closest() { return null; },
+    focus() {},
+    click() { const fn = (this._listeners || {}).click; return fn ? fn() : null; },
+    contains() { return false; },
+    get firstChild() { return this.children[0] || null; },
+    get childElementCount() { return this.children.length; },
+    getBoundingClientRect() { return { top: 0, left: 0, width: 0, height: 0 }; },
+    scrollIntoView() {},
+  };
+  return el;
+}
+
+const els = new Map();
+const documentStub = {
+  readyState: 'complete', head: makeEl('head'), body: makeEl('body'), documentElement: makeEl('html'),
+  getElementById(id) {
+    if (!id) return null;
+    if (els.has(id)) return els.get(id);
+    // 横幅由 JS 惰性创建：真实页面里 innerHTML 才造出按钮，这里不预先返回，
+    // 否则 backendBannerEnsure() 会误判「横幅已存在」而不再绑「重新检测」监听。
+    if (id === 'backendBanner' || id === 'backendBannerRetry') return null;
+    const el = makeEl('div');
+    el.id = id;
+    els.set(id, el);
+    return el;
+  },
+  createElement(tag) {
+    const e = makeEl(tag);
+    let _id = '';
+    Object.defineProperty(e, 'id', {
+      get() { return _id; },
+      set(v) { _id = v; if (v) els.set(v, e); },
+      enumerable: true, configurable: true,
+    });
+    return e;
+  },
+  createTextNode: (t) => ({ nodeValue: t }),
+  querySelector(sel) {
+    if (sel === '.topbar') return els.get('__topbar') || null;
+    if (sel === '#backendBannerRetry') return els.get('backendBannerRetry') || null;
+    return null;
+  },
+  querySelectorAll() { return []; },
+  addEventListener() {}, removeEventListener() {},
+};
+documentStub.documentElement.appendChild(documentStub.body);
+const topbar = makeEl('div'); topbar.id = '__topbar'; topbar.className = 'topbar';
+els.set('__topbar', topbar);
+documentStub.body.appendChild(topbar);
+
+// Project IP 模式：视图与三步容器就位（#pi-steps 保持空 → 首屏骨架靠重放补齐）。
+const view = makeEl('section'); view.id = 'view-project-ip'; els.set('view-project-ip', view);
+documentStub.body.appendChild(view);
+['pi-steps', 'pi-scenes', 'pi-progress-stages', 'pi-result'].forEach((id) => {
+  const n = makeEl('div'); n.id = id; els.set(id, n); view.appendChild(n);
+});
+
+// 探活 / 数据接口的行为开关：down=true → 全部 reject（后端未启动）。
+const state = { down: true, healthCalls: 0 };
+
+function jsonResponse(payload) {
+  return {
+    ok: true, status: 200,
+    json: async () => payload,
+    text: async () => JSON.stringify(payload),
+    headers: { get() { return 'application/json'; } },
+  };
+}
+
+const fetchStub = async (url) => {
+  const target = String(url);
+  if (target.includes('/api/health')) {
+    state.healthCalls += 1;
+    if (state.down) throw new Error('ECONNREFUSED');
+    return jsonResponse({
+      ok: true, hasYtDlp: false, hasDemucs: false, hasDeepSeekKey: false,
+      hasFfmpeg: true, hasRemotion: true, voice_providers: {},
+    });
+  }
+  if (state.down) throw new Error('ECONNREFUSED');
+  // 其它首屏接口：按调用方的期望给出最小可解析载荷。
+  const payload = Array.isArray(URL_PARSE_HINT(target)) ? [] : {};
+  return jsonResponse(Object.assign({ ok: true, items: [], profiles: [], themes: [],
+    bgms: [], templates: [], skills: [], jobs: [], renders: [] }, payload));
+};
+function URL_PARSE_HINT(u) {
+  return /\/api\/(themes|bgms|templates|skills|jobs|renders|ip-profiles)$/.test(u) ? [] : {};
+}
+
+const sandbox = {
+  document: documentStub,
+  console: { log() {}, warn() {}, error() {} },
+  navigator: { userAgent: 'node', clipboard: { writeText: async () => {} } },
+  location: { href: 'http://127.0.0.1:8888/', origin: 'http://127.0.0.1:8888', search: '', pathname: '/', hash: '' },
+  localStorage: { getItem: (k) => (k === 'studio-mode' ? 'project-ip' : null), setItem() {}, removeItem() {} },
+  sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  fetch: fetchStub,
+  setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+  requestAnimationFrame: () => 0, cancelAnimationFrame: () => {},
+  addEventListener() {}, removeEventListener() {},
+  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  URL: { createObjectURL: () => 'blob:x', revokeObjectURL() {} },
+  alert() {}, confirm: () => true, prompt: () => '',
+  Headers: class {}, FormData: class {}, Event: class {}, CustomEvent: class {}, ErrorEvent: class {},
+  JSON, Math, Date, Promise, Error, TypeError, String, Number, Boolean, Object, Array, RegExp,
+};
+sandbox.window = sandbox; sandbox.self = sandbox; sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+
+const out = { errors: [], rejections: [] };
+process.on('unhandledRejection', (r) => out.rejections.push(String((r && r.message) || r)));
+
+try {
+  vm.runInContext(code, sandbox, { filename: 'app.js' });
+} catch (err) {
+  out.errors.push(String((err && err.message) || err));
+}
+
+const flush = () => new Promise((r) => setImmediate(r));
+
+(async () => {
+  for (let i = 0; i < 6; i += 1) await flush();
+
+  const steps = els.get('pi-steps');
+  out.stepsBefore = steps ? steps.childElementCount : -1;
+  out.bannerPresent = Boolean(els.get('backendBanner'));
+  out.probeCallsAfterBoot = state.healthCalls;
+
+  // 后端恢复 → 点横幅「重新检测」→ 恢复路径必须重放首屏加载器。
+  state.down = false;
+  out.replayEntryExists = typeof sandbox.piReplayFirstScreenLoader === 'function';
+  out.recoveryHelperExists = typeof sandbox.backendRecoverFirstScreenLoaders === 'function';
+  const retry = els.get('backendBannerRetry');
+  if (retry) await retry.click();
+  else out.errors.push('未找到 #backendBannerRetry（横幅未渲染 → 恢复入口缺失）');
+  for (let i = 0; i < 6; i += 1) await flush();
+
+  out.stepsAfter = steps ? steps.childElementCount : -1;
+  out.probeCallsAfterRecovery = state.healthCalls;
+  out.bannerAfterRecovery = Boolean(els.get('backendBanner') && els.get('backendBanner').isConnected);
+
+  // 幂等：再重放一次不得堆叠骨架。
+  if (out.recoveryHelperExists) await sandbox.backendRecoverFirstScreenLoaders();
+  for (let i = 0; i < 6; i += 1) await flush();
+  out.stepsAfterTwice = steps ? steps.childElementCount : -1;
+
+  console.log(JSON.stringify(out));
+  process.exit(0);
+})();
+"""
+
+
+class HealthProbeRecoveryBehaviourTest(unittest.TestCase):
+    """T17b 行为回归：探活早退 → 恢复后首屏加载器被重放，三步骨架可见且幂等。
+
+    用 Node 在最小 DOM stub 下真实执行整份 app.js：
+    fetch 先一律 reject（后端未启动），`boot()` 探活失败早退；
+    随后后端恢复并点击横幅「重新检测」，断言首屏加载器被重放、骨架有内容、
+    重复恢复不堆叠骨架。
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        node = shutil.which("node")
+        if not node:
+            raise unittest.SkipTest("未找到 node，跳过 T17b 探活恢复行为回归（需 Node 24）")
+        cls.node = node
+        proc = subprocess.run(
+            [node, "-e", _HEALTH_RECOVERY_PROBE_JS],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=dict(os.environ, APP_JS_PATH=str(HealthProbeRecoveryReplayTest.APP_JS)),
+        )
+        if proc.returncode != 0:
+            raise AssertionError(
+                "node 执行 app.js 探活恢复探针失败：\n"
+                f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
+            )
+        lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+        if not lines:  # pragma: no cover
+            raise AssertionError(f"探活恢复探针无输出；stderr: {proc.stderr}")
+        cls.result = json.loads(lines[-1])
+
+    def test_no_top_level_or_recovery_errors(self) -> None:
+        self.assertEqual(self.result.get("errors"), [], msg=f"探活恢复链路抛错：{self.result.get('errors')}")
+        self.assertEqual(
+            self.result.get("rejections"), [],
+            msg=f"探活恢复链路留下未处理拒绝：{self.result.get('rejections')}",
+        )
+
+    def test_recovery_helper_and_replay_entry_exist_at_runtime(self) -> None:
+        self.assertTrue(
+            self.result.get("recoveryHelperExists"),
+            "backendRecoverFirstScreenLoaders() 必须在运行期可调用",
+        )
+        self.assertTrue(
+            self.result.get("replayEntryExists"),
+            "piReplayFirstScreenLoader() 必须在运行期可调用",
+        )
+
+    def test_backend_banner_rendered_when_probe_failed(self) -> None:
+        """探活失败必须渲染带「重新检测」的横幅 —— 那是唯一的恢复入口。"""
+        self.assertTrue(self.result.get("bannerPresent"), "探活失败后 #backendBanner 未渲染")
+
+    def test_first_screen_has_content_after_recovery(self) -> None:
+        """恢复后首屏必须可见三步骨架（不是半恢复空页）。"""
+        self.assertGreater(
+            self.result.get("stepsAfter", 0), 0,
+            msg="探活恢复后三步工作流骨架仍为空 —— 仍是『半恢复空页』",
+        )
+
+    def test_recovery_banner_is_removed(self) -> None:
+        """恢复成功后横幅必须收起（不能与已恢复的首屏并存）。"""
+        self.assertFalse(self.result.get("bannerAfterRecovery"), "恢复成功后 #backendBanner 仍未移除")
+
+    def test_recovery_retry_probes_health_again(self) -> None:
+        """恢复回调必须重新探活（health 至少被调用两次：boot + 重试）。"""
+        self.assertGreaterEqual(
+            self.result.get("probeCallsAfterRecovery", 0), 2,
+            msg="恢复回调未重新探活（health 调用次数未增加）",
+        )
+        self.assertGreater(
+            self.result.get("probeCallsAfterRecovery", 0),
+            self.result.get("probeCallsAfterBoot", 0),
+            "点击「重新检测」后 health 调用次数应增加",
+        )
+
+    def test_repeated_recovery_is_idempotent(self) -> None:
+        """重复恢复不得堆叠骨架（幂等，不重复渲染）。"""
+        self.assertEqual(
+            self.result.get("stepsAfterTwice"),
+            self.result.get("stepsAfter"),
+            msg="重复触发首屏加载器重放后骨架子节点数变化 —— 幂等被破坏",
         )
 
 
