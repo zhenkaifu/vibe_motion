@@ -2780,3 +2780,296 @@ body[data-studio-mode="project-ip"] .pi-voice-preview audio {
     width: 100%;
   }
 }
+
+/* ==========================================================================
+   T23b1：VibeMotion 高审美画风选择、原型/转场徽章与关键帧接触表
+   严格作用域：body:not([data-studio-mode="project-ip"]) 下专属 vm-* 类，
+   绝不污染 Project IP 的 pi-* 样式或全局 token。
+   ========================================================================== */
+
+body:not([data-studio-mode="project-ip"]) .vm-aesthetic-panel {
+  margin-top: 22px;
+  padding: 24px 26px 26px;
+  border: 1px solid rgba(227, 179, 90, 0.24);
+  border-radius: 18px;
+  background: linear-gradient(160deg, rgba(24, 21, 15, 0.92) 0%, rgba(14, 15, 20, 0.96) 100%);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.28);
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-aesthetic-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  flex-wrap: wrap;
+  margin-bottom: 18px;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-aesthetic-title {
+  margin: 0 0 6px;
+  font-size: 19px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: 0.02em;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-aesthetic-subtitle {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-muted);
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-style-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-style-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 16px 14px;
+  text-align: left;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text);
+  cursor: pointer;
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-style-card:hover {
+  transform: translateY(-3px);
+  border-color: rgba(227, 179, 90, 0.5);
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-style-card.active {
+  border-color: var(--gold);
+  box-shadow: 0 0 0 1px var(--gold), 0 14px 32px rgba(227, 179, 90, 0.16);
+  background: rgba(227, 179, 90, 0.09);
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-style-card.is-light-card {
+  background: linear-gradient(145deg, rgba(255, 252, 245, 0.96), rgba(245, 240, 230, 0.9));
+  color: #1c1a16;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-style-card.is-light-card .vm-style-desc,
+body:not([data-studio-mode="project-ip"]) .vm-style-card.is-light-card .vm-style-meta {
+  color: rgba(28, 26, 22, 0.72);
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-style-swatches {
+  display: flex;
+  height: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  gap: 3px;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-style-swatch {
+  flex: 1;
+  border-radius: 4px;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-style-name {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-style-desc {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-muted);
+  min-height: 38px;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-style-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-family: var(--font-mono, monospace);
+  letter-spacing: 0.06em;
+  color: var(--gold);
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-preview-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-top: 20px;
+  padding-top: 18px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-preview-status {
+  font-size: 13px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-preview-status.loading {
+  color: var(--gold);
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-preview-status.error {
+  color: #ff8a7a;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-preview-status.success {
+  color: #8fe0b5;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-shot-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-shot-badges-title {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin-right: 4px;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+  border: 1px solid rgba(227, 179, 90, 0.32);
+  background: rgba(227, 179, 90, 0.1);
+  color: #f3cf7d;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-badge-transition {
+  border-color: rgba(56, 189, 248, 0.3);
+  background: rgba(56, 189, 248, 0.1);
+  color: #8fdcf9;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-contact-sheet {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 18px;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-frame-card {
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(0, 0, 0, 0.32);
+  transition: transform 0.2s ease, border-color 0.2s ease;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-frame-card:hover {
+  transform: translateY(-2px);
+  border-color: rgba(227, 179, 90, 0.45);
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-frame-thumb-link {
+  display: block;
+  aspect-ratio: 16 / 9;
+  background: #0d0f14;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-frame-thumb {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-frame-caption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  flex-wrap: wrap;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-frame-tag {
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-skeleton-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 18px;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-skeleton-card {
+  border-radius: 12px;
+  aspect-ratio: 16 / 10;
+  border: 1px solid rgba(227, 179, 90, 0.14);
+  background: linear-gradient(100deg, rgba(255, 255, 255, 0.03) 20%, rgba(227, 179, 90, 0.12) 45%, rgba(255, 255, 255, 0.03) 70%);
+  background-size: 220% 100%;
+  animation: vmSkeletonShimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes vmSkeletonShimmer {
+  0% { background-position: 120% 0; }
+  100% { background-position: -120% 0; }
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-top: 16px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 107, 90, 0.45);
+  background: rgba(255, 107, 90, 0.1);
+  color: #ffc2b8;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+body:not([data-studio-mode="project-ip"]) .vm-empty-preview {
+  margin-top: 16px;
+  padding: 20px;
+  border-radius: 12px;
+  border: 1px dashed rgba(227, 179, 90, 0.28);
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+@media (max-width: 1380px) {
+  body:not([data-studio-mode="project-ip"]) .vm-style-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  body:not([data-studio-mode="project-ip"]) .vm-contact-sheet,
+  body:not([data-studio-mode="project-ip"]) .vm-skeleton-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 860px) {
+  body:not([data-studio-mode="project-ip"]) .vm-style-grid,
+  body:not([data-studio-mode="project-ip"]) .vm-contact-sheet,
+  body:not([data-studio-mode="project-ip"]) .vm-skeleton-grid {
+    grid-template-columns: 1fr;
+  }
+}
