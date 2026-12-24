@@ -37,6 +37,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_JS = ROOT / "web" / "static" / "app.js"
+STYLES_CSS = ROOT / "web" / "static" / "styles.css"
 
 # 最小 DOM / 浏览器 stub：足以让 app.js 顶层求值与 boot() 跑完，不引入 jsdom。
 # 与仓库里既有的排查思路一致（存在性优先：getElementById 缺失时惰性造节点）。
@@ -828,6 +829,221 @@ class ProjectIpDegradedSkeletonWithChildrenTest(unittest.TestCase):
         text = (self.result.get("skeleton") or {}).get("text", "").strip()
         self.assertTrue(text, msg="降级骨架文案为空 —— 用户仍看到空白")
         self.assertRegex(text, r"[\u4e00-\u9fff]", msg="降级骨架文案必须是中文提示")
+
+class ProjectIpColdStyleScopeTest(unittest.TestCase):
+    """T18a-1：styles.css 里 pi-* 冷调样式的作用域隔离（静态断言）。
+
+    Project IP 视图用的是「深空曜石冷调」体系，VibeMotion 用的是黑金暖调体系。
+    两套 token 同名（``--accent`` / ``--border`` / ``--fg`` ...），如果冷调
+    ``pi-*`` 规则是游离（没有作用域前缀）的，切到 VibeMotion 后这些规则仍然
+    命中——表现为「切模式后冷调残留 / 黑金被污染」。
+
+    本类锁定四条：
+      1. 所有 pi-* 选择器子句都必须落在 ``[data-studio-mode="project-ip"]`` 作用域内；
+      2. VibeMotion 黑金 token（:root 里的 ``--gold: #e3b35a``）未被收窄/覆盖；
+      3. 不存在「全局通配 / 裸元素」选择器去命中 project-ip 节点；
+      4. 响应式 ``@media`` 里的 pi-* 选择器同样带作用域（否则小屏会反向泄漏）。
+    """
+
+    SCOPE = 'data-studio-mode="project-ip"'
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = STYLES_CSS.read_text(encoding="utf-8")
+        cls.lines = cls.text.splitlines()
+
+    # ── 工具：按大括号配平切出顶层规则块（含 @media 内嵌）─────────────
+    @classmethod
+    def _blocks(cls):
+        """返回 [(selector_text, start_line)]；嵌套块会被剥离到最外层。"""
+        out = []
+        depth = 0
+        selbuf = ""
+        line = 1
+        for idx, ch in enumerate(cls.text):
+            if ch == "\n":
+                line += 1
+            elif ch == "{":
+                if depth == 0:
+                    out.append((selbuf, line))
+                    selbuf = ""
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    selbuf = ""
+            elif depth == 0:
+                selbuf += ch
+        return out
+
+    @staticmethod
+    def _clean(selector: str) -> str:
+        return re.sub(r"/\*.*?\*/", "", selector, flags=re.S).strip()
+
+    def _unscoped_pi_clauses(self):
+        """返回所有「含 pi- 但没有作用域前缀」的选择器子句。"""
+        offenders = []
+        for sel, start_line in self._blocks():
+            cleaned = self._clean(sel)
+            if not cleaned or cleaned.startswith("@"):
+                continue
+            for part in cleaned.split(","):
+                clause = part.strip()
+                if "pi-" in clause and self.SCOPE not in clause:
+                    offenders.append((start_line, clause))
+        return offenders
+
+    # ── ① 无游离的 pi-* 规则 ────────────────────────────────────────────
+    def test_no_unscoped_pi_selectors(self) -> None:
+        """styles.css 里不允许存在无作用域前缀的 pi-* 规则。"""
+        offenders = self._unscoped_pi_clauses()
+        self.assertEqual(
+            offenders, [],
+            msg=(
+                "发现游离（无 data-studio-mode=\"project-ip\" 作用域）的 pi-* 规则，"
+                "切回 VibeMotion 后会冷调残留：\n"
+                + "\n".join(f"  line {ln}: {cl}..." for ln, cl in offenders[:20])
+            ),
+        )
+
+    def test_project_ip_scope_selector_exists(self) -> None:
+        """project-ip 作用域选择器必须真实存在（不能靠删除规则凑隔离）。"""
+        self.assertIn(
+            '[data-studio-mode="project-ip"]', self.text,
+            msg="styles.css 缺少 [data-studio-mode=\"project-ip\"] 作用域块",
+        )
+        self.assertGreaterEqual(
+            self.text.count('body[data-studio-mode="project-ip"]'), 50,
+            msg="带 body 前缀的 project-ip 作用域规则数量异常偏少 —— 可能被删改",
+        )
+
+    def test_media_query_pi_selectors_are_scoped(self) -> None:
+        """@media 内的 pi-* 选择器同样必须带作用域（防小屏反向泄漏）。"""
+        inside_media = []
+        depth = 0
+        selbuf = ""
+        for ch in self.text:
+            if ch == "{":
+                if depth == 0:
+                    selbuf = ""
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            elif depth == 0:
+                selbuf += ch
+        with_media = re.findall(r"@media[^{]*\{(.*?)\n\}", self.text, flags=re.S)
+        self.assertTrue(with_media, msg="styles.css 里没有 @media 块 —— 结构被改动")
+        for block in with_media:
+            for sel_line in re.findall(r"^\s*(.+?)\s*\{", block, flags=re.M):
+                if "pi-" in sel_line and self.SCOPE not in sel_line:
+                    inside_media.append(sel_line.strip())
+        self.assertEqual(
+            inside_media, [],
+            msg=f"@media 内存在不带作用域的 pi-* 选择器：{inside_media[:10]}",
+        )
+
+    # ── ② VibeMotion 黑金主题不被污染 ───────────────────────────────────
+    def test_vibemotion_gold_tokens_not_overridden_globally(self) -> None:
+        """:root 里的黑金 token 必须仍是默认（并未被冷调值全局替换）。"""
+        self.assertIn("--gold: #e3b35a;", self.text, msg="VibeMotion 黑金 --gold 被改掉了")
+        self.assertIn("--bg: #080a0f;", self.text, msg="VibeMotion 黑金 --bg 被改掉了")
+        # 冷调值必须只出现在作用域块里，不能出现在 :root 默认块。
+        root_block = self.text.split(":root {", 1)[1].split("}", 1)[0]
+        self.assertNotIn("#5E6AD2", root_block, msg=":root 默认块被塞进了冷调 accent")
+        self.assertNotIn("#0B0D12", root_block, msg=":root 默认块被塞进了冷调 bg")
+
+    def test_no_wildcard_selector_hits_project_ip_nodes(self) -> None:
+        """不存在「全局通配 / 裸元素」选择器去命中 project-ip 节点（无全局覆盖）。"""
+        offenders = []
+        for sel, start_line in self._blocks():
+            cleaned = self._clean(sel)
+            if not cleaned or cleaned.startswith("@"):
+                continue
+            for part in cleaned.split(","):
+                clause = part.strip().rstrip("{").strip()
+                if clause in {"*", "body", "html, body", "body *"}:
+                    offenders.append((start_line, clause))
+        # 允许 * {} / body {} 存在（基础重置），但必须不含冷调 token 覆盖。
+        for start_line, clause in offenders:
+            block = self._block_body_at(start_line)
+            self.assertNotIn(
+                "--accent: #5E6AD2", block,
+                msg=f"全局通配选择器 {clause!r} 里塞了冷调 token（line {start_line}）",
+            )
+
+    def _block_body_at(self, target_line: int) -> str:
+        """按起始行号取回该规则块的 body 文本。"""
+        depth = 0
+        line = 1
+        started = False
+        buf = []
+        for ch in self.text:
+            if ch == "\n":
+                line += 1
+            if ch == "{":
+                if depth == 0 and line == target_line:
+                    started = True
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0 and started:
+                    return "".join(buf)
+            elif started and depth == 1:
+                buf.append(ch)
+        return ""
+
+    # ── ③ 切回 vibemotion 后冷调不残留（结构保证）─────────────────────
+    def test_cold_tokens_only_declared_under_scope(self) -> None:
+        """冷调 token（--accent: #5E6AD2 等）只能声明在 project-ip 作用域块里。"""
+        cold_markers = ("#5E6AD2", "#0B0D12", "#7C87E8", "#63B3ED")
+        depth = 0
+        line = 1
+        cur_sel = ""
+        selbuf = ""
+        violations = []
+        for ch in self.text:
+            if ch == "\n":
+                line += 1
+            if ch == "{":
+                if depth == 0:
+                    cur_sel = self._clean(selbuf)
+                    selbuf = ""
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    selbuf = ""
+            elif depth == 0:
+                selbuf += ch
+        # 逐块扫描：任何含冷调色值的块，其选择器必须全部带 project-ip 作用域。
+        for sel, start_line in self._blocks():
+            cleaned = self._clean(sel)
+            if not cleaned or cleaned.startswith("@"):
+                continue
+            body = self._block_body_at(start_line)
+            if not any(marker in body for marker in cold_markers):
+                continue
+            for part in cleaned.split(","):
+                clause = part.strip()
+                if self.SCOPE not in clause:
+                    violations.append((start_line, clause))
+        self.assertEqual(
+            violations, [],
+            msg=(
+                "冷调 token 声明出现在无作用域的选择器里 —— 切回 vibemotion 后会残留：\n"
+                + "\n".join(f"  line {ln}: {cl}..." for ln, cl in violations[:20])
+            ),
+        )
+
+    def test_pi_modal_backdrop_token_scope(self) -> None:
+        """#ip-profile-modal 挂在 body 下（不在 #view-project-ip 内），
+        它的冷调 token 声明必须挂 body[data-studio-mode] 作用域。"""
+        self.assertRegex(
+            self.text,
+            r'body\[data-studio-mode="project-ip"\]\s+\.pi-modal-backdrop',
+            msg=".pi-modal-backdrop 的冷调 token 声明缺少 body[data-studio-mode] 作用域",
+        )
+
 
 if __name__ == "__main__":  # pragma: no cover
     sys.exit(unittest.main())

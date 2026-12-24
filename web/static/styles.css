@@ -1332,7 +1332,7 @@ input[type="text"]:focus, select:focus {
    ===================================================================== */
 
 [data-studio-mode="project-ip"],
-.pi-modal-backdrop {
+body[data-studio-mode="project-ip"] .pi-modal-backdrop {
   --bg: #0B0D12;
   --fg: #F2F5F9;
   --accent: #5E6AD2;
@@ -1487,27 +1487,27 @@ body[data-studio-mode="project-ip"] .studio-mode-btn[aria-selected="true"] {
 }
 
 /* ---------- 3. 视图头部 / 三步步骤条 ---------- */
-.pi-header {
+body[data-studio-mode="project-ip"] .pi-header {
   align-items: flex-end;
   flex-wrap: wrap;
 }
 
-.pi-header h2 {
+body[data-studio-mode="project-ip"] .pi-header h2 {
   font-size: 25px;
   letter-spacing: -0.015em;
 }
 
-.pi-header .muted {
+body[data-studio-mode="project-ip"] .pi-header .muted {
   max-width: 660px;
 }
 
-.pi-header-actions {
+body[data-studio-mode="project-ip"] .pi-header-actions {
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
-.pi-steps {
+body[data-studio-mode="project-ip"] .pi-steps {
   display: flex;
   align-items: center;
   gap: 0;
@@ -1516,7 +1516,7 @@ body[data-studio-mode="project-ip"] .studio-mode-btn[aria-selected="true"] {
   padding: 0;
 }
 
-.pi-step-item {
+body[data-studio-mode="project-ip"] .pi-step-item {
   position: relative;
   display: flex;
   align-items: center;
@@ -1529,7 +1529,7 @@ body[data-studio-mode="project-ip"] .studio-mode-btn[aria-selected="true"] {
   transition: color 0.16s ease;
 }
 
-.pi-step-item + .pi-step-item::before {
+body[data-studio-mode="project-ip"] .pi-step-item + .pi-step-item::before {
   content: "";
   position: absolute;
   left: 0;
@@ -1540,7 +1540,7 @@ body[data-studio-mode="project-ip"] .studio-mode-btn[aria-selected="true"] {
   background: var(--border);
 }
 
-.pi-step-index {
+body[data-studio-mode="project-ip"] .pi-step-index {
   display: grid;
   place-items: center;
   width: 26px;
@@ -1556,42 +1556,42 @@ body[data-studio-mode="project-ip"] .studio-mode-btn[aria-selected="true"] {
   transition: all 0.18s ease;
 }
 
-.pi-step-label {
+body[data-studio-mode="project-ip"] .pi-step-label {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.pi-step-item.active {
+body[data-studio-mode="project-ip"] .pi-step-item.active {
   color: var(--fg);
   font-weight: 600;
 }
 
-.pi-step-item.active .pi-step-index {
+body[data-studio-mode="project-ip"] .pi-step-item.active .pi-step-index {
   background: var(--accent);
   border-color: var(--accent);
   color: #FFFFFF;
   box-shadow: 0 0 0 4px var(--accent-soft);
 }
 
-.pi-step-item.done {
+body[data-studio-mode="project-ip"] .pi-step-item.done {
   color: var(--muted-strong);
 }
 
-.pi-step-item.done .pi-step-index {
+body[data-studio-mode="project-ip"] .pi-step-item.done .pi-step-index {
   border-color: var(--accent-line);
   background: var(--accent-soft);
   color: var(--accent-hover);
 }
 
 /* ---------- 4. 工作流面板（玻璃拟态卡片） ---------- */
-.pi-workflow {
+body[data-studio-mode="project-ip"] .pi-workflow {
   display: flex;
   flex-direction: column;
   gap: 20px;
 }
 
-.pi-workflow .pi-panel {
+body[data-studio-mode="project-ip"] .pi-workflow .pi-panel {
   background: var(--card);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -1601,21 +1601,21 @@ body[data-studio-mode="project-ip"] .studio-mode-btn[aria-selected="true"] {
   padding: 24px 26px;
 }
 
-.pi-workflow .pi-panel[hidden] {
+body[data-studio-mode="project-ip"] .pi-workflow .pi-panel[hidden] {
   display: none;
 }
 
-.pi-panel .panel-title-row {
+body[data-studio-mode="project-ip"] .pi-panel .panel-title-row {
   margin-bottom: 20px;
 }
 
-.pi-panel .panel-title-row h3 {
+body[data-studio-mode="project-ip"] .pi-panel .panel-title-row h3 {
   font-size: 17px;
   letter-spacing: -0.01em;
 }
 
 /* ---------- 5. 表单与行布局 ---------- */
-.pi-form-row {
+body[data-studio-mode="project-ip"] .pi-form-row {
   display: flex;
   align-items: flex-end;
   gap: 16px;
@@ -1623,23 +1623,23 @@ body[data-studio-mode="project-ip"] .studio-mode-btn[aria-selected="true"] {
   margin-bottom: 18px;
 }
 
-.pi-form-row > .form-group {
+body[data-studio-mode="project-ip"] .pi-form-row > .form-group {
   flex: 1 1 320px;
   min-width: 0;
 }
 
-.pi-path-group {
+body[data-studio-mode="project-ip"] .pi-path-group {
   flex: 1 1 460px;
 }
 
-.pi-form-actions {
+body[data-studio-mode="project-ip"] .pi-form-actions {
   display: flex;
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
 }
 
-.pi-options-row {
+body[data-studio-mode="project-ip"] .pi-options-row {
   display: flex;
   align-items: flex-end;
   gap: 16px;
@@ -1647,28 +1647,28 @@ body[data-studio-mode="project-ip"] .studio-mode-btn[aria-selected="true"] {
   margin-bottom: 16px;
 }
 
-.pi-options-row .pi-option {
+body[data-studio-mode="project-ip"] .pi-options-row .pi-option {
   flex: 0 1 240px;
   min-width: 190px;
 }
 
-.pi-option-action {
+body[data-studio-mode="project-ip"] .pi-option-action {
   display: flex;
   align-items: center;
   margin-left: auto;
   padding-bottom: 2px;
 }
 
-.pi-panel .form-group label,
-.pi-modal .form-group label {
+body[data-studio-mode="project-ip"] .pi-panel .form-group label,
+body[data-studio-mode="project-ip"] .pi-modal .form-group label {
   color: var(--muted-strong);
   font-size: 12.5px;
   font-weight: 600;
   letter-spacing: 0.01em;
 }
 
-.pi-input,
-.pi-select {
+body[data-studio-mode="project-ip"] .pi-input,
+body[data-studio-mode="project-ip"] .pi-select {
   width: 100%;
   padding: 12px 14px;
   border-radius: var(--radius-sm);
@@ -1681,69 +1681,69 @@ body[data-studio-mode="project-ip"] .studio-mode-btn[aria-selected="true"] {
   transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
 }
 
-.pi-input::placeholder {
+body[data-studio-mode="project-ip"] .pi-input::placeholder {
   color: rgba(242, 245, 249, 0.32);
 }
 
-.pi-input:hover,
-.pi-select:hover {
+body[data-studio-mode="project-ip"] .pi-input:hover,
+body[data-studio-mode="project-ip"] .pi-select:hover {
   border-color: var(--border-strong);
   background: rgba(255, 255, 255, 0.045);
 }
 
-.pi-input:focus,
-.pi-select:focus {
+body[data-studio-mode="project-ip"] .pi-input:focus,
+body[data-studio-mode="project-ip"] .pi-select:focus {
   border-color: var(--accent-line);
   background: rgba(255, 255, 255, 0.05);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
-.pi-input:disabled,
-.pi-select:disabled {
+body[data-studio-mode="project-ip"] .pi-input:disabled,
+body[data-studio-mode="project-ip"] .pi-select:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
 
-.pi-select {
+body[data-studio-mode="project-ip"] .pi-select {
   appearance: none;
   -webkit-appearance: none;
   padding-right: 34px;
   cursor: pointer;
 }
 
-.pi-select option {
+body[data-studio-mode="project-ip"] .pi-select option {
   background: #14171F;
   color: var(--fg);
 }
 
-.pi-file-input {
+body[data-studio-mode="project-ip"] .pi-file-input {
   display: none;
 }
 
-.pi-field-error {
+body[data-studio-mode="project-ip"] .pi-field-error {
   margin-top: 6px;
   font-size: 12.5px;
   color: var(--danger);
   line-height: 1.45;
 }
 
-.pi-field-error:empty {
+body[data-studio-mode="project-ip"] .pi-field-error:empty {
   display: none;
 }
 
-.pi-form-grid {
+body[data-studio-mode="project-ip"] .pi-form-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px 16px;
 }
 
-.pi-form-grid .pi-form-span-2 {
+body[data-studio-mode="project-ip"] .pi-form-grid .pi-form-span-2 {
   grid-column: span 2;
 }
 
 /* ---------- 6. 按钮态（冷调主 / 次 / 危险） ---------- */
-.pi-workflow .btn-gold,
-.pi-modal .btn-gold,
+body[data-studio-mode="project-ip"] .pi-workflow .btn-gold,
+body[data-studio-mode="project-ip"] .pi-modal .btn-gold,
 body[data-studio-mode="project-ip"] .btn-gold,
 body[data-studio-mode="project-ip"] .pi-primary {
   background: linear-gradient(180deg, #6B76DC, var(--accent));
@@ -1753,8 +1753,8 @@ body[data-studio-mode="project-ip"] .pi-primary {
   box-shadow: 0 10px 26px rgba(94, 106, 210, 0.28);
 }
 
-.pi-workflow .btn-gold:hover:not(:disabled),
-.pi-modal .btn-gold:hover:not(:disabled),
+body[data-studio-mode="project-ip"] .pi-workflow .btn-gold:hover:not(:disabled),
+body[data-studio-mode="project-ip"] .pi-modal .btn-gold:hover:not(:disabled),
 body[data-studio-mode="project-ip"] .btn-gold:hover:not(:disabled),
 body[data-studio-mode="project-ip"] .pi-primary:hover:not(:disabled) {
   background: linear-gradient(180deg, #7C87E8, #6B76DC);
@@ -1763,60 +1763,60 @@ body[data-studio-mode="project-ip"] .pi-primary:hover:not(:disabled) {
 }
 
 body[data-studio-mode="project-ip"] .btn-ghost,
-.pi-modal .btn-ghost {
+body[data-studio-mode="project-ip"] .pi-modal .btn-ghost {
   background: rgba(255, 255, 255, 0.04);
   border-color: var(--border);
   color: var(--muted-strong);
 }
 
 body[data-studio-mode="project-ip"] .btn-ghost:hover:not(:disabled),
-.pi-modal .btn-ghost:hover:not(:disabled) {
+body[data-studio-mode="project-ip"] .pi-modal .btn-ghost:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.08);
   border-color: var(--border-strong);
   color: var(--fg);
 }
 
 body[data-studio-mode="project-ip"] .btn-danger-ghost,
-.pi-modal .btn-danger-ghost {
+body[data-studio-mode="project-ip"] .pi-modal .btn-danger-ghost {
   background: transparent;
   border-color: transparent;
   color: var(--muted);
 }
 
 body[data-studio-mode="project-ip"] .btn-danger-ghost:hover:not(:disabled),
-.pi-modal .btn-danger-ghost:hover:not(:disabled) {
+body[data-studio-mode="project-ip"] .pi-modal .btn-danger-ghost:hover:not(:disabled) {
   color: var(--danger);
   background: rgba(248, 113, 113, 0.12);
   border-color: rgba(248, 113, 113, 0.28);
 }
 
 body[data-studio-mode="project-ip"] .btn:disabled,
-.pi-modal .btn:disabled {
+body[data-studio-mode="project-ip"] .pi-modal .btn:disabled {
   opacity: 0.45;
   box-shadow: none;
   transform: none;
 }
 
 body[data-studio-mode="project-ip"] .btn:focus-visible,
-.pi-modal .btn:focus-visible {
+body[data-studio-mode="project-ip"] .pi-modal .btn:focus-visible {
   outline: 2px solid var(--accent-line);
   outline-offset: 2px;
 }
 
-.pi-upload-btn {
+body[data-studio-mode="project-ip"] .pi-upload-btn {
   align-self: flex-start;
 }
 
 /* ---------- 7. 拖放区（虚线框 + dragover 高亮） ---------- */
-.pi-drop-row {
+body[data-studio-mode="project-ip"] .pi-drop-row {
   display: flex;
   flex-direction: column;
   gap: 12px;
   margin-bottom: 18px;
 }
 
-.pi-dropzone,
-.pi-drop {
+body[data-studio-mode="project-ip"] .pi-dropzone,
+body[data-studio-mode="project-ip"] .pi-drop {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1832,36 +1832,36 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   margin-bottom: 0;
 }
 
-.pi-dropzone:hover,
-.pi-dropzone:focus-visible,
-.pi-drop:hover {
+body[data-studio-mode="project-ip"] .pi-dropzone:hover,
+body[data-studio-mode="project-ip"] .pi-dropzone:focus-visible,
+body[data-studio-mode="project-ip"] .pi-drop:hover {
   border-color: var(--accent-line);
   background: rgba(94, 106, 210, 0.06);
   outline: none;
 }
 
-.pi-dropzone.dragover,
-.pi-dropzone.drag-over,
-.pi-drop.dragover,
-.pi-drop.drag-over {
+body[data-studio-mode="project-ip"] .pi-dropzone.dragover,
+body[data-studio-mode="project-ip"] .pi-dropzone.drag-over,
+body[data-studio-mode="project-ip"] .pi-drop.dragover,
+body[data-studio-mode="project-ip"] .pi-drop.drag-over {
   border-color: var(--accent);
   background: var(--accent-soft);
   box-shadow: inset 0 0 0 3px rgba(94, 106, 210, 0.16);
 }
 
-.pi-dropzone .upload-icon {
+body[data-studio-mode="project-ip"] .pi-dropzone .upload-icon {
   font-size: 22px;
   color: var(--accent-hover);
   margin-bottom: 4px;
 }
 
-.pi-dropzone .upload-title {
+body[data-studio-mode="project-ip"] .pi-dropzone .upload-title {
   font-size: 14px;
   font-weight: 600;
   color: var(--fg);
 }
 
-.pi-dropzone .upload-sub {
+body[data-studio-mode="project-ip"] .pi-dropzone .upload-sub {
   font-size: 12px;
   color: var(--muted);
   line-height: 1.5;
@@ -1869,7 +1869,7 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
 }
 
 /* ---------- 8. 素材列表 / 空态 / 状态行 ---------- */
-.pi-asset-list {
+body[data-studio-mode="project-ip"] .pi-asset-list {
   list-style: none;
   display: flex;
   flex-wrap: wrap;
@@ -1878,8 +1878,8 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   padding: 0;
 }
 
-.pi-asset-list > li,
-.pi-asset-item {
+body[data-studio-mode="project-ip"] .pi-asset-list > li,
+body[data-studio-mode="project-ip"] .pi-asset-item {
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -1892,15 +1892,15 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   font-size: 12.5px;
 }
 
-.pi-asset-name {
+body[data-studio-mode="project-ip"] .pi-asset-name {
   max-width: 220px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.pi-asset-list > li button,
-.pi-asset-remove {
+body[data-studio-mode="project-ip"] .pi-asset-list > li button,
+body[data-studio-mode="project-ip"] .pi-asset-remove {
   border: none;
   background: transparent;
   color: var(--muted);
@@ -1910,67 +1910,67 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   padding: 0 2px;
 }
 
-.pi-asset-list > li button:hover,
-.pi-asset-remove:hover {
+body[data-studio-mode="project-ip"] .pi-asset-list > li button:hover,
+body[data-studio-mode="project-ip"] .pi-asset-remove:hover {
   color: var(--danger);
 }
 
-.pi-asset-empty.empty-state {
+body[data-studio-mode="project-ip"] .pi-asset-empty.empty-state {
   padding: 34px 20px;
   border-radius: var(--radius-sm);
   border: 1px dashed var(--border);
   background: rgba(255, 255, 255, 0.015);
 }
 
-.pi-asset-empty[hidden] {
+body[data-studio-mode="project-ip"] .pi-asset-empty[hidden] {
   display: none;
 }
 
-.pi-asset-empty h3,
-.pi-scenes-empty h3,
-.pi-profile-empty h3,
-.pi-analysis-empty h3 {
+body[data-studio-mode="project-ip"] .pi-asset-empty h3,
+body[data-studio-mode="project-ip"] .pi-scenes-empty h3,
+body[data-studio-mode="project-ip"] .pi-profile-empty h3,
+body[data-studio-mode="project-ip"] .pi-analysis-empty h3 {
   font-size: 15px;
   color: var(--fg);
 }
 
-.pi-asset-empty p,
-.pi-scenes-empty p,
-.pi-profile-empty p,
-.pi-analysis-empty p {
+body[data-studio-mode="project-ip"] .pi-asset-empty p,
+body[data-studio-mode="project-ip"] .pi-scenes-empty p,
+body[data-studio-mode="project-ip"] .pi-profile-empty p,
+body[data-studio-mode="project-ip"] .pi-analysis-empty p {
   max-width: 520px;
   margin: 6px auto 0;
 }
 
-.pi-status-line {
+body[data-studio-mode="project-ip"] .pi-status-line {
   margin: 4px 0 14px;
   font-size: 13px;
   line-height: 1.5;
   color: var(--muted);
 }
 
-.pi-status-line:empty {
+body[data-studio-mode="project-ip"] .pi-status-line:empty {
   display: none;
 }
 
-.pi-status-line.is-error,
-.pi-status-line.error {
+body[data-studio-mode="project-ip"] .pi-status-line.is-error,
+body[data-studio-mode="project-ip"] .pi-status-line.error {
   color: var(--danger);
 }
 
-.pi-status-line.is-success,
-.pi-status-line.success {
+body[data-studio-mode="project-ip"] .pi-status-line.is-success,
+body[data-studio-mode="project-ip"] .pi-status-line.success {
   color: var(--success);
 }
 
 /* ---------- 9. 项目洞察区 ---------- */
-.pi-analysis {
+body[data-studio-mode="project-ip"] .pi-analysis {
   margin-top: 6px;
   padding-top: 18px;
   border-top: 1px solid var(--border);
 }
 
-.pi-analysis-empty {
+body[data-studio-mode="project-ip"] .pi-analysis-empty {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1981,35 +1981,35 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   background: rgba(255, 255, 255, 0.015);
 }
 
-.pi-analysis-empty .empty-icon {
+body[data-studio-mode="project-ip"] .pi-analysis-empty .empty-icon {
   font-size: 26px;
   color: var(--accent-hover);
   margin-bottom: 8px;
 }
 
-.pi-analysis-body {
+body[data-studio-mode="project-ip"] .pi-analysis-body {
   display: flex;
   flex-direction: column;
   gap: 14px;
 }
 
-.pi-analysis-body[hidden] {
+body[data-studio-mode="project-ip"] .pi-analysis-body[hidden] {
   display: none;
 }
 
-.pi-analysis-summary {
+body[data-studio-mode="project-ip"] .pi-analysis-summary {
   font-size: 14px;
   line-height: 1.75;
   color: var(--muted-strong);
 }
 
-.pi-analysis-tags {
+body[data-studio-mode="project-ip"] .pi-analysis-tags {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
 }
 
-.pi-analysis-tag {
+body[data-studio-mode="project-ip"] .pi-analysis-tag {
   padding: 5px 11px;
   border-radius: 999px;
   border: 1px solid var(--accent-line);
@@ -2020,7 +2020,7 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   white-space: nowrap;
 }
 
-.pi-analysis-highlights {
+body[data-studio-mode="project-ip"] .pi-analysis-highlights {
   list-style: none;
   display: flex;
   flex-direction: column;
@@ -2029,7 +2029,7 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   padding: 0;
 }
 
-.pi-analysis-highlights > li {
+body[data-studio-mode="project-ip"] .pi-analysis-highlights > li {
   position: relative;
   padding-left: 20px;
   font-size: 13.5px;
@@ -2037,7 +2037,7 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   color: var(--muted-strong);
 }
 
-.pi-analysis-highlights > li::before {
+body[data-studio-mode="project-ip"] .pi-analysis-highlights > li::before {
   content: "";
   position: absolute;
   left: 4px;
@@ -2049,13 +2049,13 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
 }
 
 /* ---------- 10. 分镜卡片（玻璃拟态） ---------- */
-.pi-scenes-list {
+body[data-studio-mode="project-ip"] .pi-scenes-list {
   display: flex;
   flex-direction: column;
   gap: 14px;
 }
 
-.pi-scene-card {
+body[data-studio-mode="project-ip"] .pi-scene-card {
   position: relative;
   padding: 18px 20px;
   border-radius: 14px;
@@ -2067,18 +2067,18 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   transition: border-color 0.16s ease, background 0.16s ease;
 }
 
-.pi-scene-card:hover {
+body[data-studio-mode="project-ip"] .pi-scene-card:hover {
   border-color: var(--border-strong);
   background: var(--card-strong);
 }
 
-.pi-scene-card.is-active,
-.pi-scene-card.active {
+body[data-studio-mode="project-ip"] .pi-scene-card.is-active,
+body[data-studio-mode="project-ip"] .pi-scene-card.active {
   border-color: var(--accent-line);
   box-shadow: 0 0 0 1px rgba(94, 106, 210, 0.22), var(--shadow-soft);
 }
 
-.pi-scene-head {
+body[data-studio-mode="project-ip"] .pi-scene-head {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -2086,7 +2086,7 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   margin-bottom: 12px;
 }
 
-.pi-scene-index {
+body[data-studio-mode="project-ip"] .pi-scene-index {
   display: grid;
   place-items: center;
   width: 26px;
@@ -2101,7 +2101,7 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   font-variant-numeric: tabular-nums;
 }
 
-.pi-scene-title {
+body[data-studio-mode="project-ip"] .pi-scene-title {
   flex: 1 1 200px;
   min-width: 0;
   font-size: 14.5px;
@@ -2109,7 +2109,7 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   color: var(--fg);
 }
 
-.pi-scene-meta {
+body[data-studio-mode="project-ip"] .pi-scene-meta {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -2118,8 +2118,8 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   color: var(--muted);
 }
 
-.pi-scene-tag,
-.pi-scene-badge {
+body[data-studio-mode="project-ip"] .pi-scene-tag,
+body[data-studio-mode="project-ip"] .pi-scene-badge {
   padding: 4px 9px;
   border-radius: 999px;
   border: 1px solid var(--border);
@@ -2129,27 +2129,27 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   white-space: nowrap;
 }
 
-.pi-scene-body {
+body[data-studio-mode="project-ip"] .pi-scene-body {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 300px);
   gap: 16px;
   align-items: start;
 }
 
-.pi-scene-fields {
+body[data-studio-mode="project-ip"] .pi-scene-fields {
   display: flex;
   flex-direction: column;
   gap: 12px;
   min-width: 0;
 }
 
-.pi-scene-field {
+body[data-studio-mode="project-ip"] .pi-scene-field {
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
-.pi-scene-field label {
+body[data-studio-mode="project-ip"] .pi-scene-field label {
   font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.04em;
@@ -2157,8 +2157,8 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   color: var(--muted);
 }
 
-.pi-scene-textarea,
-.pi-scene-card textarea {
+body[data-studio-mode="project-ip"] .pi-scene-textarea,
+body[data-studio-mode="project-ip"] .pi-scene-card textarea {
   width: 100%;
   min-height: 82px;
   resize: vertical;
@@ -2174,14 +2174,14 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
-.pi-scene-textarea:focus,
-.pi-scene-card textarea:focus {
+body[data-studio-mode="project-ip"] .pi-scene-textarea:focus,
+body[data-studio-mode="project-ip"] .pi-scene-card textarea:focus {
   border-color: var(--accent-line);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
-.pi-scene-thumb,
-.pi-scene-asset {
+body[data-studio-mode="project-ip"] .pi-scene-thumb,
+body[data-studio-mode="project-ip"] .pi-scene-asset {
   position: relative;
   display: grid;
   place-items: center;
@@ -2192,17 +2192,17 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   overflow: hidden;
 }
 
-.pi-scene-thumb img,
-.pi-scene-thumb video,
-.pi-scene-asset img,
-.pi-scene-asset video {
+body[data-studio-mode="project-ip"] .pi-scene-thumb img,
+body[data-studio-mode="project-ip"] .pi-scene-thumb video,
+body[data-studio-mode="project-ip"] .pi-scene-asset img,
+body[data-studio-mode="project-ip"] .pi-scene-asset video {
   display: block;
   width: 100%;
   height: 100%;
   object-fit: cover;
 }
 
-.pi-scene-thumb-empty {
+body[data-studio-mode="project-ip"] .pi-scene-thumb-empty {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -2213,13 +2213,13 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   text-align: center;
 }
 
-.pi-scene-thumb-empty .empty-icon {
+body[data-studio-mode="project-ip"] .pi-scene-thumb-empty .empty-icon {
   font-size: 20px;
   color: var(--border-strong);
   margin: 0;
 }
 
-.pi-scene-foot {
+body[data-studio-mode="project-ip"] .pi-scene-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2231,8 +2231,8 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
 }
 
 /* ---------- 11. 字数统计与超预算标黄（amber） ---------- */
-.pi-word-count,
-.pi-charcount {
+body[data-studio-mode="project-ip"] .pi-word-count,
+body[data-studio-mode="project-ip"] .pi-charcount {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -2242,35 +2242,35 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   transition: color 0.16s ease;
 }
 
-.pi-word-count.over-budget,
-.pi-charcount.over-budget,
-.over-budget {
+body[data-studio-mode="project-ip"] .pi-word-count.over-budget,
+body[data-studio-mode="project-ip"] .pi-charcount.over-budget,
+body[data-studio-mode="project-ip"] .over-budget {
   color: var(--amber);
   font-weight: 600;
 }
 
-.pi-word-count.over-budget::before,
-.pi-charcount.over-budget::before,
-.over-budget::before {
+body[data-studio-mode="project-ip"] .pi-word-count.over-budget::before,
+body[data-studio-mode="project-ip"] .pi-charcount.over-budget::before,
+body[data-studio-mode="project-ip"] .over-budget::before {
   content: "⚠";
   font-size: 12px;
   line-height: 1;
 }
 
-.over-budget:empty::before {
+body[data-studio-mode="project-ip"] .over-budget:empty::before {
   content: "";
 }
 
-.pi-scene-textarea.over-budget,
-.pi-scene-card textarea.over-budget,
-.pi-input.over-budget {
+body[data-studio-mode="project-ip"] .pi-scene-textarea.over-budget,
+body[data-studio-mode="project-ip"] .pi-scene-card textarea.over-budget,
+body[data-studio-mode="project-ip"] .pi-input.over-budget {
   border-color: rgba(245, 181, 71, 0.55);
   background: var(--amber-soft);
   box-shadow: 0 0 0 3px rgba(245, 181, 71, 0.10);
 }
 
 /* ---------- 12. 渲染选项 / 进度条 ---------- */
-.pi-render-options {
+body[data-studio-mode="project-ip"] .pi-render-options {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2279,7 +2279,7 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   margin-bottom: 18px;
 }
 
-.pi-toggle {
+body[data-studio-mode="project-ip"] .pi-toggle {
   display: inline-flex;
   align-items: center;
   gap: 9px;
@@ -2288,21 +2288,21 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   cursor: pointer;
 }
 
-.pi-toggle input[type="checkbox"] {
+body[data-studio-mode="project-ip"] .pi-toggle input[type="checkbox"] {
   width: 16px;
   height: 16px;
   accent-color: var(--accent);
   cursor: pointer;
 }
 
-.pi-progress {
+body[data-studio-mode="project-ip"] .pi-progress {
   padding: 16px 18px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: rgba(255, 255, 255, 0.02);
 }
 
-.pi-progress-bar {
+body[data-studio-mode="project-ip"] .pi-progress-bar {
   width: 100%;
   height: 7px;
   margin-bottom: 10px;
@@ -2311,7 +2311,7 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   overflow: hidden;
 }
 
-.pi-progress-fill {
+body[data-studio-mode="project-ip"] .pi-progress-fill {
   width: 0%;
   height: 100%;
   border-radius: 999px;
@@ -2320,7 +2320,7 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   transition: width 0.4s ease;
 }
 
-.pi-progress-meta {
+body[data-studio-mode="project-ip"] .pi-progress-meta {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2330,24 +2330,24 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   color: var(--muted);
 }
 
-.pi-progress-stage {
+body[data-studio-mode="project-ip"] .pi-progress-stage {
   color: var(--muted-strong);
 }
 
-.pi-progress-pct {
+body[data-studio-mode="project-ip"] .pi-progress-pct {
   font-variant-numeric: tabular-nums;
   font-weight: 600;
   color: var(--fg);
 }
 
-.pi-progress-stages {
+body[data-studio-mode="project-ip"] .pi-progress-stages {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
 }
 
-.pi-progress-step {
+body[data-studio-mode="project-ip"] .pi-progress-step {
   padding: 4px 10px;
   border-radius: 999px;
   border: 1px solid var(--border);
@@ -2358,23 +2358,23 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   transition: all 0.16s ease;
 }
 
-.pi-progress-step.active,
-.pi-progress-step.is-active {
+body[data-studio-mode="project-ip"] .pi-progress-step.active,
+body[data-studio-mode="project-ip"] .pi-progress-step.is-active {
   border-color: var(--accent-line);
   background: var(--accent-soft);
   color: var(--accent-hover);
   font-weight: 600;
 }
 
-.pi-progress-step.done,
-.pi-progress-step.is-done {
+body[data-studio-mode="project-ip"] .pi-progress-step.done,
+body[data-studio-mode="project-ip"] .pi-progress-step.is-done {
   border-color: rgba(74, 222, 128, 0.3);
   background: rgba(74, 222, 128, 0.1);
   color: var(--success);
 }
 
 /* ---------- 13. 渲染结果 ---------- */
-.pi-result {
+body[data-studio-mode="project-ip"] .pi-result {
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -2383,11 +2383,11 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   border-top: 1px solid var(--border);
 }
 
-.pi-result[hidden] {
+body[data-studio-mode="project-ip"] .pi-result[hidden] {
   display: none;
 }
 
-.pi-result-video {
+body[data-studio-mode="project-ip"] .pi-result-video {
   max-width: 420px;
   border-radius: 14px;
   border: 1px solid var(--border);
@@ -2395,14 +2395,14 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   overflow: hidden;
 }
 
-.pi-result-video video {
+body[data-studio-mode="project-ip"] .pi-result-video video {
   display: block;
   width: 100%;
   height: auto;
   background: #000;
 }
 
-.pi-result-actions {
+body[data-studio-mode="project-ip"] .pi-result-actions {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2411,7 +2411,7 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
 }
 
 /* ---------- 14. 弹窗（IP 声纹库：遮罩 + 面板） ---------- */
-.pi-modal-backdrop {
+body[data-studio-mode="project-ip"] .pi-modal-backdrop {
   position: fixed;
   inset: 0;
   z-index: 200;
@@ -2425,11 +2425,11 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   overflow-y: auto;
 }
 
-.pi-modal-backdrop[hidden] {
+body[data-studio-mode="project-ip"] .pi-modal-backdrop[hidden] {
   display: none;
 }
 
-.pi-modal {
+body[data-studio-mode="project-ip"] .pi-modal {
   width: min(1040px, 100%);
   max-height: calc(100vh - 48px);
   display: flex;
@@ -2449,7 +2449,7 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
-.pi-modal-head {
+body[data-studio-mode="project-ip"] .pi-modal-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2459,15 +2459,15 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   background: rgba(255, 255, 255, 0.02);
 }
 
-.pi-modal-head h3 {
+body[data-studio-mode="project-ip"] .pi-modal-head h3 {
   font-size: 17px;
 }
 
-.pi-modal-head .eyebrow {
+body[data-studio-mode="project-ip"] .pi-modal-head .eyebrow {
   color: var(--muted);
 }
 
-.pi-modal-body {
+body[data-studio-mode="project-ip"] .pi-modal-body {
   display: grid;
   grid-template-columns: 290px minmax(0, 1fr);
   gap: 0;
@@ -2476,7 +2476,7 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
 }
 
 /* 档案列表列 */
-.pi-profile-list-col {
+body[data-studio-mode="project-ip"] .pi-profile-list-col {
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -2486,23 +2486,23 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   min-width: 0;
 }
 
-.pi-profile-list-col h4,
-.pi-profile-form-col h4,
-.pi-voice-preview-head h4 {
+body[data-studio-mode="project-ip"] .pi-profile-list-col h4,
+body[data-studio-mode="project-ip"] .pi-profile-form-col h4,
+body[data-studio-mode="project-ip"] .pi-voice-preview-head h4 {
   margin: 0;
   font-size: 13.5px;
   font-weight: 600;
   color: var(--fg);
 }
 
-.pi-profile-list {
+body[data-studio-mode="project-ip"] .pi-profile-list {
   display: flex;
   flex-direction: column;
   gap: 8px;
   min-width: 0;
 }
 
-.pi-profile-item {
+body[data-studio-mode="project-ip"] .pi-profile-item {
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -2517,18 +2517,18 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   transition: border-color 0.15s ease, background 0.15s ease;
 }
 
-.pi-profile-item:hover {
+body[data-studio-mode="project-ip"] .pi-profile-item:hover {
   border-color: var(--border-strong);
   background: rgba(255, 255, 255, 0.06);
 }
 
-.pi-profile-item.active {
+body[data-studio-mode="project-ip"] .pi-profile-item.active {
   border-color: var(--accent-line);
   background: var(--accent-soft);
   box-shadow: 0 0 0 1px rgba(94, 106, 210, 0.2);
 }
 
-.pi-profile-item-name {
+body[data-studio-mode="project-ip"] .pi-profile-item-name {
   font-size: 13.5px;
   font-weight: 600;
   color: var(--fg);
@@ -2537,7 +2537,7 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   text-overflow: ellipsis;
 }
 
-.pi-profile-item-meta {
+body[data-studio-mode="project-ip"] .pi-profile-item-meta {
   font-size: 11.5px;
   color: var(--muted);
   white-space: nowrap;
@@ -2545,19 +2545,19 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   text-overflow: ellipsis;
 }
 
-.pi-profile-empty.empty-state {
+body[data-studio-mode="project-ip"] .pi-profile-empty.empty-state {
   padding: 26px 16px;
   border-radius: var(--radius-sm);
   border: 1px dashed var(--border);
   background: transparent;
 }
 
-.pi-profile-empty[hidden] {
+body[data-studio-mode="project-ip"] .pi-profile-empty[hidden] {
   display: none;
 }
 
 /* 档案表单列 */
-.pi-profile-form-col {
+body[data-studio-mode="project-ip"] .pi-profile-form-col {
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -2565,19 +2565,19 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   min-width: 0;
 }
 
-.pi-profile-form-head {
+body[data-studio-mode="project-ip"] .pi-profile-form-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
 }
 
-.pi-profile-form-actions {
+body[data-studio-mode="project-ip"] .pi-profile-form-actions {
   padding-top: 14px;
   border-top: 1px solid var(--border);
 }
 
-.pi-asset-upload-row {
+body[data-studio-mode="project-ip"] .pi-asset-upload-row {
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -2587,19 +2587,19 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   background: rgba(255, 255, 255, 0.02);
 }
 
-.pi-avatar-block {
+body[data-studio-mode="project-ip"] .pi-avatar-block {
   display: flex;
   align-items: center;
   gap: 14px;
   flex-wrap: wrap;
 }
 
-.pi-avatar-img[hidden],
-.pi-avatar-placeholder[hidden] {
+body[data-studio-mode="project-ip"] .pi-avatar-img[hidden],
+body[data-studio-mode="project-ip"] .pi-avatar-placeholder[hidden] {
   display: none;
 }
 
-.pi-avatar-preview {
+body[data-studio-mode="project-ip"] .pi-avatar-preview {
   display: grid;
   place-items: center;
   width: 64px;
@@ -2611,26 +2611,26 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   overflow: hidden;
 }
 
-.pi-avatar-img {
+body[data-studio-mode="project-ip"] .pi-avatar-img {
   width: 100%;
   height: 100%;
   object-fit: cover;
   display: block;
 }
 
-.pi-avatar-placeholder {
+body[data-studio-mode="project-ip"] .pi-avatar-placeholder {
   font-size: 22px;
   color: var(--muted);
 }
 
-.pi-color-row {
+body[data-studio-mode="project-ip"] .pi-color-row {
   display: flex;
   align-items: center;
   gap: 12px;
   flex-wrap: wrap;
 }
 
-.pi-color-picker {
+body[data-studio-mode="project-ip"] .pi-color-picker {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -2638,7 +2638,7 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   color: var(--muted);
 }
 
-.pi-color-input {
+body[data-studio-mode="project-ip"] .pi-color-input {
   width: 38px;
   height: 30px;
   padding: 0;
@@ -2648,7 +2648,7 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   cursor: pointer;
 }
 
-.pi-voice-upload-block {
+body[data-studio-mode="project-ip"] .pi-voice-upload-block {
   display: flex;
   flex-direction: column;
   gap: 9px;
@@ -2658,23 +2658,23 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   background: rgba(255, 255, 255, 0.02);
 }
 
-.pi-voice-upload-block label {
+body[data-studio-mode="project-ip"] .pi-voice-upload-block label {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--muted-strong);
 }
 
-.pi-voice-upload-block input[type="file"] {
+body[data-studio-mode="project-ip"] .pi-voice-upload-block input[type="file"] {
   font-size: 12.5px;
   color: var(--muted);
   max-width: 100%;
 }
 
-.pi-voice-upload-block .btn {
+body[data-studio-mode="project-ip"] .pi-voice-upload-block .btn {
   align-self: flex-start;
 }
 
-.pi-voice-preview {
+body[data-studio-mode="project-ip"] .pi-voice-preview {
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -2684,7 +2684,7 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   background: rgba(255, 255, 255, 0.02);
 }
 
-.pi-voice-preview-head {
+body[data-studio-mode="project-ip"] .pi-voice-preview-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2692,7 +2692,7 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
   flex-wrap: wrap;
 }
 
-.pi-voice-preview audio {
+body[data-studio-mode="project-ip"] .pi-voice-preview audio {
   width: 100%;
   height: 38px;
   filter: invert(0.92) hue-rotate(180deg) saturate(1.4);
@@ -2700,15 +2700,15 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
 
 /* ---------- 15. 响应式收敛（小屏不横向溢出） ---------- */
 @media (max-width: 980px) {
-  .pi-scene-body {
+  body[data-studio-mode="project-ip"] .pi-scene-body {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .pi-modal-body {
+  body[data-studio-mode="project-ip"] .pi-modal-body {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .pi-profile-list-col {
+  body[data-studio-mode="project-ip"] .pi-profile-list-col {
     border-right: none;
     border-bottom: 1px solid var(--border);
   }
@@ -2726,39 +2726,39 @@ body[data-studio-mode="project-ip"] .btn:focus-visible,
     width: 100%;
   }
 
-  .pi-steps {
+  body[data-studio-mode="project-ip"] .pi-steps {
     flex-direction: column;
     align-items: stretch;
     gap: 6px;
   }
 
-  .pi-step-item + .pi-step-item::before {
+  body[data-studio-mode="project-ip"] .pi-step-item + .pi-step-item::before {
     display: none;
   }
 
-  .pi-form-grid {
+  body[data-studio-mode="project-ip"] .pi-form-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .pi-form-grid .pi-form-span-2 {
+  body[data-studio-mode="project-ip"] .pi-form-grid .pi-form-span-2 {
     grid-column: auto;
   }
 
-  .pi-option-action {
+  body[data-studio-mode="project-ip"] .pi-option-action {
     margin-left: 0;
     width: 100%;
   }
 
-  .pi-option-action .btn,
-  .pi-form-actions .btn {
+  body[data-studio-mode="project-ip"] .pi-option-action .btn,
+  body[data-studio-mode="project-ip"] .pi-form-actions .btn {
     width: 100%;
   }
 
-  .pi-render-options {
+  body[data-studio-mode="project-ip"] .pi-render-options {
     align-items: stretch;
   }
 
-  .pi-render-options .btn {
+  body[data-studio-mode="project-ip"] .pi-render-options .btn {
     width: 100%;
   }
 }
