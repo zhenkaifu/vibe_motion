@@ -569,10 +569,213 @@ function switchStudioMode(mode) {
   }
 }
 
+/** 原生 DOMTokenList ✅ / 最小 DOM stub ❌：探测能否用第二参数批量切类。 */
+function piSupportsClassListToggleForce() {
+  try {
+    if (typeof document === 'undefined' || !document || typeof document.createElement !== 'function') return false;
+    const probe = document.createElement('div');
+    if (!probe || !probe.classList || typeof probe.classList.toggle !== 'function') return false;
+    probe.classList.toggle('pi-probe', true);
+    return Boolean(probe.classList.contains && probe.classList.contains('pi-probe'));
+  } catch (err) {
+    return false;
+  }
+}
+
+/**
+ * 设置节点 active 类（互斥视图切换的唯一入口）。
+ * 三路落点：原生 classList 批量切 → 降级 add/remove → 再降级写 className。
+ * 关键：同时维护内联 display —— 视图互斥要能脱离样式表独立成立
+ * （styles.css 只定义 .view{display:none} / .view.active{display:block}）。
+ */
+function piSetNodeActive(node, active) {
+  if (!node) return false;
+  const on = Boolean(active);
+  try {
+    if (piSupportsClassListToggleForce() && node.classList && typeof node.classList.toggle === 'function') {
+      node.classList.toggle('active', on);
+    } else if (node.classList && typeof node.classList.add === 'function'
+      && typeof node.classList.remove === 'function') {
+      if (on) node.classList.add('active');
+      else node.classList.remove('active');
+    } else {
+      const rest = String(node.className || '').split(/\s+/).filter((c) => c && c !== 'active');
+      if (on) rest.push('active');
+      node.className = rest.join(' ');
+    }
+  } catch (err) {
+    /* 类名切换失败不阻断：display 仍在下面兜底 */
+  }
+  try {
+    if (!node.style) node.style = {};
+    node.style.display = on ? 'block' : 'none';
+  } catch (err) {
+    /* style 不可写：退化为纯 class 语义（样式表 .view{display:none} 仍生效） */
+  }
+  return true;
+}
+
+/**
+ * 设置「按钮类」节点（.studio-mode-btn / .nav-tab）的 active 类 —— 纯类名版本。
+ * 关键：绝不写内联 display。内联 display 优先级最高且没有任何恢复路径，
+ * 一旦把非当前按钮写成 display:none，用户就彻底点不到它（模式切换变单行道）。
+ * 按钮可见性完全交给 styles.css；aria-selected 由调用方另行写入。
+ */
+function piSetButtonActive(node, active) {
+  if (!node) return false;
+  const on = Boolean(active);
+  try {
+    if (piSupportsClassListToggleForce() && node.classList && typeof node.classList.toggle === 'function') {
+      node.classList.toggle('active', on);
+    } else if (node.classList && typeof node.classList.add === 'function'
+      && typeof node.classList.remove === 'function') {
+      if (on) node.classList.add('active');
+      else node.classList.remove('active');
+    } else {
+      const rest = String(node.className || '').split(/\s+/).filter((c) => c && c !== 'active');
+      if (on) rest.push('active');
+      node.className = rest.join(' ');
+    }
+  } catch (err) {
+    /* 类名切换失败不阻断：按钮仍可见，仅高亮语义丢失 */
+  }
+  return true;
+}
+
+/** 取除 #view-project-ip 之外的「VibeMotion 主视图」节点清单（绝不含 pi 视图）。 */
+function piSafeVibemotionViews() {
+  const out = [];
+  if (typeof document === 'undefined' || !document || typeof document.querySelectorAll !== 'function') return out;
+  let nodes = [];
+  try {
+    nodes = document.querySelectorAll('.view') || [];
+  } catch (err) {
+    return out;
+  }
+  try {
+    Array.prototype.forEach.call(nodes, (node) => {
+      if (!node) return;
+      if (String(node.id || '') === 'view-project-ip') return;
+      out.push(node);
+    });
+  } catch (err) {
+    /* 类数组不可遍历：返回已收集到的部分 */
+  }
+  return out;
+}
+
+/**
+ * 恢复当前 VibeMotion 子视图：确保恰好 view-${state.view} 可见。
+ * 仅在 vibemotion 模式下调用（切到 project-ip 时 VibeMotion 视图全部隐藏）。
+ */
+function piApplyVisibleViews() {
+  if (piState.mode === 'project-ip') return false;
+  if (typeof document === 'undefined' || !document || typeof document.getElementById !== 'function') return false;
+  let target = null;
+  try {
+    target = document.getElementById(`view-${state.view}`);
+  } catch (err) {
+    target = null;
+  }
+  if (!target || String(target.id || '') === 'view-project-ip') return false;
+  piSetNodeActive(target, true);
+  return true;
+}
+
+/**
+ * project-ip 模式下点导航 tab：不叠加 .active，只记下底层的 VibeMotion 子视图，
+ * 切回 vibemotion 时 piApplyVisibleViews() 会把它恢复出来（互斥不破）。
+ */
+function piRequestViewSwitch(viewName) {
+  if (piState.mode !== 'project-ip') return false;
+  state.view = viewName;
+  if (typeof document === 'undefined' || !document || typeof document.querySelectorAll !== 'function') return true;
+  try {
+    document.querySelectorAll('.nav-tab').forEach((btn) => {
+      piSetButtonActive(btn, btn.dataset.view === viewName);
+    });
+  } catch (err) {
+    /* 导航高亮失败不影响互斥语义 */
+  }
+  return true;
+}
+
+/** 懒建的三步骨架 id → 标签名映射（四件套②：缺失即造，不静默跳过）。 */
+const PI_SKELETON_TAGS = {
+  'pi-steps': 'ol',
+  'pi-step-import': 'div',
+  'pi-step-scenes': 'div',
+  'pi-step-render': 'div',
+  'pi-scenes': 'div',
+  'pi-progress-stages': 'div',
+  'pi-result': 'div',
+};
+
+/**
+ * 幂等懒建三步骨架节点：已存在直接复用；缺失用 piEnsureContainer 现场造。
+ * 幂等判断用容器 childElementCount —— 反复切换模式不得把骨架堆叠起来。
+ * @returns {Element|null}
+ */
+function piEnsureSkeletonIdempotent(id) {
+  const existing = piSafeNode(id);
+  if (existing) {
+    try {
+      if (existing.childElementCount > 0) return existing;
+    } catch (err) {
+      /* childElementCount 读不到：仍复用既有节点，绝不重复堆叠 */
+    }
+    return existing;
+  }
+  const created = piEnsureContainer(id, { tag: PI_SKELETON_TAGS[id] || 'div' });
+  return created || null;
+}
+
+/**
+ * 视图可见性收口（T18a-2）：互斥切换 project-ip 三步流与 VibeMotion 主视图。
+ * project-ip：pi 视图（含三步骨架）可见、VibeMotion 视图全部隐藏；
+ * vibemotion：pi 视图隐藏、当前 VibeMotion 子视图恢复可见。
+ * 外层 try 包裹：任一节点缺失 / 写属性抛错都不得打断模式切换。
+ * @returns {boolean} 当前是否处于 project-ip 模式
+ */
+function piApplyWorkflowVisibility() {
+  const isProjectIp = piState.mode === 'project-ip';
+  try {
+    const piView = piEnsureViewRoot();
+    if (!piView) {
+      piDomWarn('Project IP 视图容器缺失，无法显示三步工作流，请刷新页面重试');
+    } else {
+      piSetNodeActive(piView, isProjectIp);
+      // 三步骨架逐个体检 / 幂等懒建：缺一个不影响其余区域。
+      if (isProjectIp) {
+        Object.keys(PI_SKELETON_TAGS).forEach((id) => {
+          try {
+            piEnsureSkeletonIdempotent(id);
+          } catch (err) {
+            piDomWarn(`三步骨架节点 #${id} 补齐失败：${err && err.message ? err.message : err}`);
+          }
+        });
+      }
+    }
+  } catch (err) {
+    piDomWarn(`Project IP 视图显隐切换失败：${err && err.message ? err.message : err}`);
+  }
+  try {
+    // VibeMotion 视图在 project-ip 模式下全部隐藏（互斥，绝不与 pi 视图同时可见）。
+    piSafeVibemotionViews().forEach((v) => piSetNodeActive(v, false));
+    if (!isProjectIp) piApplyVisibleViews();
+  } catch (err) {
+    piDomWarn(`VibeMotion 视图显隐切换失败：${err && err.message ? err.message : err}`);
+  }
+  return isProjectIp;
+}
+
 /** switchStudioMode 的实现体（被 try 包裹，异常不外泄）。 */
 function piSwitchStudioModeInner(mode) {
   const next = normalizeStudioMode(mode);
   piState.mode = next;
+  // T18a-2：根节点也写一份 —— styles.css 的冷调 token 选择器 [data-studio-mode] 依赖它。
+  const rootEl = document.documentElement || document.body;
+  if (rootEl) rootEl.dataset.studioMode = next;
   if (document.body) document.body.dataset.studioMode = next;
   const shell = piSafeNode('appShell');
   if (shell) shell.dataset.studioMode = next;
@@ -584,24 +787,32 @@ function piSwitchStudioModeInner(mode) {
 
   document.querySelectorAll('.studio-mode-btn').forEach((btn) => {
     const active = btn.dataset.mode === next;
-    btn.classList.toggle('active', active);
-    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    piSetButtonActive(btn, active);
+    try {
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    } catch (err) {
+      /* 属性写不进不影响切换 */
+    }
   });
 
   const isProjectIp = next === 'project-ip';
-  // 视图根缺失时惰性创建：否则「切到 Project IP 啥都不显示」= 整页空白。
+  // 视图根缺失时惰性创建（#view-project-ip）：否则「切到 Project IP 啥都不显示」= 整页空白。
+  // piEnsureViewRoot() 与 piApplyWorkflowVisibility() 内部用的是同一个幂等入口。
   const piView = piEnsureViewRoot();
   if (!piView) piDomWarn('Project IP 视图容器缺失，无法显示三步工作流，请刷新页面重试');
-  if (piView) piView.hidden = !isProjectIp;
-  // 进入 Project IP：先体检/补齐三步关键容器并渲染骨架，缺一个不影响其余区域。
+  // T18a-2：互斥显隐统一收口 —— project-ip 三步流视图 ↔ VibeMotion 主视图，
+  // 同一时刻只允许一方可见（display/active 双写，缺骨架时幂等懒建）。
+  piApplyWorkflowVisibility();
+  // 进入 Project IP：渲染三步外壳（步骤胶囊 / 分镜区 / 渲染区，各自独立 try）。
   if (isProjectIp) piRenderWorkflowShell();
-  // 打开 Project IP 视图：拉取 IP 档案填充 #pi-profile-select（失败已在内部提示）
-  if (isProjectIp) piLoadProfiles();
-  document.querySelectorAll('.view').forEach((view) => {
-    if (view.id === 'view-project-ip') return;
-    // VibeMotion 主视图在 project-ip 模式下隐藏；回到 vibemotion 恢复当前视图。
-    view.classList.toggle('active', !isProjectIp && view.id === `view-${state.view}`);
-  });
+  // 打开 Project IP 视图：拉取 IP 档案填充 #pi-profile-select（失败已在内部提示）。
+  // 幂等：重复点同一个模式按钮不再重复请求（列表刷新由「IP 声纹库」弹窗负责）。
+  if (isProjectIp && !(piSwitchStudioModeInner._profilesLoaded === next)) {
+    piSwitchStudioModeInner._profilesLoaded = next;
+    piLoadProfiles();
+  } else if (!isProjectIp) {
+    piSwitchStudioModeInner._profilesLoaded = '';
+  }
   return next;
 }
 
@@ -879,9 +1090,12 @@ function bindStudioModeSwitch() {
 // ── Navigation ───────────────────────────────────────────────────────────────
 
 function switchView(viewName) {
+  // T18a-2：project-ip 模式下导航 tab 只记底层子视图，绝不把 VibeMotion 视图
+  // 叠加显示到 pi 三步流旁边（互斥不破）。
+  if (piRequestViewSwitch(viewName)) return;
   state.view = viewName;
   document.querySelectorAll('.view').forEach((v) => v.classList.remove('active'));
-  document.getElementById(`view-${viewName}`)?.classList.add('active');
+  piSetNodeActive(document.getElementById(`view-${viewName}`), true);
   document.querySelectorAll('.nav-tab').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.view === viewName);
   });

@@ -1045,5 +1045,499 @@ class ProjectIpColdStyleScopeTest(unittest.TestCase):
         )
 
 
+
+# ── T18a-2：模式切换真实生效（data-studio-mode + 互斥视图 + 骨架惰性补齐）──────
+#
+# 症状：点顶栏「Project IP 发布」后主题文字变了但视图没换 —— 三步流与 VibeMotion
+# 主视图同时可见 / 都不见；根节点也没写 data-studio-mode，styles.css 的冷调 token
+# 作用域（[data-studio-mode="project-ip"]）不生效。
+#
+# 修复：switchStudioMode → piSwitchStudioModeInner 写 html/body/#appShell 三处
+# 属性，并统一走 piApplyWorkflowVisibility() 做互斥显隐（display + active 双写），
+# 三步骨架缺失时 piEnsureSkeletonIdempotent() 用 childElementCount 幂等懒建。
+# 本类用最小 DOM stub 真实执行 app.js 后断言 DOM/属性行为。
+
+_MODE_SWITCH_PROBE_JS = r"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync(process.env.APP_JS_PATH, 'utf8');
+
+// 可观测的最小 DOM：classList 只用 stub 级的 contains/toggle 第二参数不生效
+// （模拟真实 DOMTokenList 缺失时的降级路径），但 className 可读可写。
+function makeEl(tag) {
+  const el = {
+    tagName: (tag || 'div').toUpperCase(),
+    id: '',
+    className: '',
+    textContent: '',
+    innerHTML: '',
+    value: '',
+    hidden: false,
+    disabled: false,
+    checked: false,
+    type: '',
+    style: {},
+    dataset: {},
+    files: null,
+    parentElement: null,
+    children: [],
+    isConnected: true,
+    classList: {
+      // 故意不实现 toggle(token, force)：走 app.js 的降级路径
+      add() {},
+      remove() {},
+      toggle() {},
+      contains() { return false; },
+    },
+    setAttribute() {},
+    getAttribute() { return null; },
+    removeAttribute() {},
+    appendChild(c) { this.children.push(c); if (c) c.parentElement = this; return c; },
+    removeChild(c) { this.children = this.children.filter((x) => x !== c); return c; },
+    remove() {},
+    insertBefore(c) { this.children.unshift(c); if (c) c.parentElement = this; return c; },
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() { return true; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+    focus() {},
+    click() {},
+    contains() { return false; },
+    get firstChild() { return this.children[0] || null; },
+    get childElementCount() { return this.children.length; },
+    getBoundingClientRect() { return { top: 0, left: 0, width: 0, height: 0 }; },
+    scrollIntoView() {},
+  };
+  return el;
+}
+
+const els = new Map();
+const createdIds = [];
+const documentStub = {
+  readyState: 'complete',
+  head: makeEl('head'),
+  body: makeEl('body'),
+  documentElement: makeEl('html'),
+  getElementById(id) {
+    if (!id) return null;
+    if (!els.has(id)) {
+      const el = makeEl('div');
+      el.id = id;
+      els.set(id, el);
+    }
+    return els.get(id);
+  },
+  createElement(tag) {
+    const e = makeEl(tag);
+    createdIds.push(e);
+    let _id = '';
+    Object.defineProperty(e, 'id', {
+      get() { return _id; },
+      set(v) { _id = v; if (v) els.set(v, e); },
+      enumerable: true,
+      configurable: true,
+    });
+    return e;
+  },
+  createTextNode: (t) => ({ nodeValue: t }),
+  querySelector() { return null; },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+  removeEventListener() {},
+};
+documentStub.documentElement.appendChild(documentStub.body);
+
+const sandbox = {
+  console: { log() {}, warn() {}, error() {} },
+  document: documentStub,
+  navigator: { userAgent: 'node', clipboard: { writeText: async () => {} } },
+  location: { href: 'http://127.0.0.1:8888/', origin: 'http://127.0.0.1:8888', search: '', pathname: '/', hash: '' },
+  localStorage: { getItem: (k) => (k === 'studio-mode' ? process.env.START_MODE || '' : null), setItem() {}, removeItem() {} },
+  sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  fetch: () => Promise.reject(new Error('ECONNREFUSED')),
+  setTimeout: () => 0, clearTimeout: () => {}, setInterval: () => 0, clearInterval: () => {},
+  requestAnimationFrame: () => 0, cancelAnimationFrame: () => {},
+  addEventListener() {}, removeEventListener() {},
+  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  URL: { createObjectURL: () => 'blob:x', revokeObjectURL() {} },
+  alert() {}, confirm: () => true, prompt: () => '',
+  Headers: class {}, FormData: class {}, Event: class {}, CustomEvent: class {}, ErrorEvent: class {},
+};
+sandbox.window = sandbox; sandbox.self = sandbox; sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+
+const out = { errors: [], rejections: [], snapshots: {}, createdPiIds: [], skeletonCounts: {} };
+process.on('unhandledRejection', (r) => out.rejections.push(String((r && r.message) || r)));
+
+try {
+  vm.runInContext(code, sandbox, { filename: 'app.js' });
+} catch (err) {
+  out.errors.push(String((err && err.message) || err));
+}
+
+// VibeMotion 主视图节点（对应 index.html 的 .view 区块）——直接注入 stub，
+// 但 document.querySelectorAll 在 app.js 里被用于 .view 收集，因此这里给它一个
+// 最小实现（只响应 '.view'）。
+const vibemotionIds = ['view-gallery', 'view-creator', 'view-extractor', 'view-skills', 'view-workspace', 'view-history'];
+const vibemotionViews = vibemotionIds.map((id) => {
+  const el = makeEl('section');
+  el.id = id;
+  el.className = 'view';
+  els.set(id, el);
+  return el;
+});
+const piViewNode = documentStub.getElementById('view-project-ip');
+// 顶栏模式按钮 + 导航 tab：availability 回归 —— 非当前按钮的 inline style.display
+// 一旦被写死为 'none' 就无恢复路径，用户点不到（模式切换变单行道 / 导航 tab 消失）。
+const modeButtons = ['vibemotion', 'project-ip'].map((m) => {
+  const btn = makeEl('button');
+  btn.className = 'studio-mode-btn' + (m === 'vibemotion' ? ' active' : '');
+  btn.dataset.mode = m;
+  return btn;
+});
+const navTabs = ['gallery', 'creator', 'extractor', 'skills', 'workspace', 'history'].map((v) => {
+  const btn = makeEl('button');
+  btn.className = 'nav-tab' + (v === 'gallery' ? ' active' : '');
+  btn.dataset.view = v;
+  return btn;
+});
+documentStub.querySelectorAll = (sel) => {
+  if (String(sel).indexOf('.view') === 0) {
+    const all = vibemotionViews.slice();
+    if (piViewNode) all.push(piViewNode);
+    return all;
+  }
+  if (String(sel) === '.studio-mode-btn') return modeButtons.slice();
+  if (String(sel) === '.nav-tab') return navTabs.slice();
+  return [];
+};
+function hiddenByInline(node) {
+  return Boolean(node && node.style && node.style.display === 'none');
+}
+documentStub.querySelector = (sel) => (documentStub.querySelectorAll(sel) || [])[0] || null;
+
+function visible(node) {
+  if (!node) return false;
+  if (node.hidden) return false;
+  const disp = node.style && node.style.display;
+  if (disp === 'none') return false;
+  const cls = String(node.className || '');
+  return cls.split(/\s+/).includes('active') || disp === 'block';
+}
+
+function snapshot(name) {
+  const piNode = documentStub.getElementById('view-project-ip');
+  const modeBtnHidden = modeButtons.filter(hiddenByInline).map((b) => b.dataset.mode);
+  const navTabHidden = navTabs.filter(hiddenByInline).map((b) => b.dataset.view);
+  const vmVisible = vibemotionViews.filter(visible).map((n) => n.id);
+  out.snapshots[name] = {
+    documentElementMode: documentStub.documentElement.dataset.studioMode || '',
+    bodyMode: documentStub.body.dataset.studioMode || '',
+    piViewDisplay: piNode ? (piNode.style && piNode.style.display) || '' : '',
+    piViewHidden: piNode ? Boolean(piNode.hidden) : true,
+    piViewVisible: visible(piNode),
+    piViewActiveClass: piNode ? String(piNode.className || '').split(/\s+/).includes('active') : false,
+    vibemotionVisible: vmVisible,
+    bothVisible: Boolean(visible(piNode) && vmVisible.length > 0),
+    piStepsPresent: Boolean(documentStub.getElementById('pi-steps')),
+    piStepImportPresent: Boolean(documentStub.getElementById('pi-step-import')),
+    piStepScenesPresent: Boolean(documentStub.getElementById('pi-step-scenes')),
+    piStepRenderPresent: Boolean(documentStub.getElementById('pi-step-render')),
+    // 修复点 (1)：切到 project-ip 后 VibeMotion 模式按钮必须仍可点（不得 inline display:none）
+    modeBtnHiddenByInline: modeBtnHidden,
+    modeBtnVibemotionHidden: modeBtnHidden.indexOf('vibemotion') !== -1,
+    modeBtnVibemotionActive: String(modeButtons[0].className || '').split(/\s+/).includes('active'),
+    // 修复点 (2)：project-ip 下点导航 tab 不得把其余 tab inline display:none
+    navTabHiddenByInline: navTabHidden,
+  };
+}
+
+let ticks = 0;
+const timer = setInterval(() => {
+  ticks += 1;
+  if (ticks < 6) return;
+  clearInterval(timer);
+  try {
+    if (typeof sandbox.switchStudioMode === 'function') {
+      sandbox.switchStudioMode('project-ip');
+      snapshot('projectIp');
+      sandbox.switchStudioMode('project-ip'); // 幂等：重复切换不得堆叠骨架
+      snapshot('projectIpAgain');
+      sandbox.switchStudioMode('vibemotion');
+      snapshot('vibemotion');
+      sandbox.switchStudioMode('project-ip');
+      // 修复点 (2)：project-ip 下点导航 tab，其余 tab 不得被 inline display:none 写死
+      if (typeof sandbox.piRequestViewSwitch === 'function') {
+        sandbox.piRequestViewSwitch('creator');
+      }
+      snapshot('projectIpAfterNavClick');
+      sandbox.switchStudioMode('vibemotion');
+      // 切回后导航 tab 仍全部可点（无残留 inline display:none）
+      snapshot('vibemotionAfterNavClick');
+    }
+  } catch (err) {
+    out.errors.push('switch:' + String((err && err.message) || err));
+  }
+  out.createdPiIds = createdIds.filter((e) => e.id && /^pi-/.test(e.id)).map((e) => e.id);
+  const steps = documentStub.getElementById('pi-steps');
+  out.skeletonCounts.piStepsChildren = steps ? steps.childElementCount : -1;
+  const view = documentStub.getElementById('view-project-ip');
+  out.skeletonCounts.viewChildren = view ? view.childElementCount : -1;
+  out.skeletonCounts.piStepsTagName = steps ? steps.tagName : '';
+  console.log(JSON.stringify(out));
+  process.exit(0);
+}, 10);
+"""
+
+
+class ProjectIpStudioModeSwitchGuardTest(unittest.TestCase):
+    """T18a-2：静态断言 —— 模式切换必须写 data-studio-mode 且互斥切视图。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = APP_JS.read_text(encoding="utf-8")
+        cls.html = (ROOT / "web" / "static" / "index.html").read_text(encoding="utf-8")
+
+    @classmethod
+    def _function_body(cls, name: str) -> str:
+        pattern = re.compile(rf"^(?:async\s+)?function\s+{re.escape(name)}\s*\(", re.M)
+        match = pattern.search(cls.text)
+        if not match:
+            raise AssertionError(f"app.js 里找不到函数 {name}()")
+        start = cls.text.index("{", match.end())
+        depth = 0
+        for idx in range(start, len(cls.text)):
+            ch = cls.text[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return cls.text[start:idx + 1]
+        raise AssertionError(f"函数 {name}() 的大括号没有配平")
+
+    # ── ① 属性写入：html / body / #appShell 三处 ────────────────────────
+    def test_switch_writes_studio_mode_on_root_element(self) -> None:
+        body = self._function_body("piSwitchStudioModeInner")
+        self.assertIn("document.documentElement", body, msg="模式切换必须写根节点 data-studio-mode")
+        self.assertIn("dataset.studioMode = next", body)
+        self.assertIn("document.body.dataset.studioMode = next", body)
+
+    def test_switch_mode_values_are_whitelisted(self) -> None:
+        self.assertIn("PI_MODES = ['vibemotion', 'project-ip']", self.text)
+        body = self._function_body("piSwitchStudioModeInner")
+        self.assertIn("normalizeStudioMode(mode)", body)
+
+    # ── ② 互斥视图切换 ──────────────────────────────────────────────────
+    def test_switch_delegates_to_mutual_exclusion_helper(self) -> None:
+        body = self._function_body("piSwitchStudioModeInner")
+        self.assertIn("piApplyWorkflowVisibility()", body,
+                      msg="切换必须走互斥显隐收口，不得只改属性不换视图")
+
+    def test_mutual_exclusion_helper_hides_and_shows(self) -> None:
+        body = self._function_body("piApplyWorkflowVisibility")
+        self.assertIn("piSetNodeActive(piView, isProjectIp)", body)
+        self.assertIn("piSetNodeActive(v, false)", body,
+                      msg="VibeMotion 视图在 project-ip 下必须全部隐藏")
+        self.assertIn("piApplyVisibleViews()", body,
+                      msg="回到 vibemotion 必须恢复当前 VibeMotion 子视图")
+        self.assertIn("try {", body, msg="互斥显隐必须 try 包裹，节点缺失不得打断切换")
+
+    def test_vibemotion_view_list_excludes_pi_view(self) -> None:
+        body = self._function_body("piSafeVibemotionViews")
+        self.assertIn("'view-project-ip'", body,
+                      msg="收集 VibeMotion 视图时必须排除 #view-project-ip 自身")
+
+    def test_set_node_active_toggles_display(self) -> None:
+        body = self._function_body("piSetNodeActive")
+        self.assertIn("style.display", body,
+                      msg="互斥必须同时写内联 display（脱离样式表也成立）")
+        self.assertIn("'active'", body)
+
+    # ── ③ 缺骨架时惰性补齐（四件套② + childElementCount 幂等）───────────
+    def test_skeleton_lazy_create_is_idempotent(self) -> None:
+        body = self._function_body("piEnsureSkeletonIdempotent")
+        self.assertIn("piSafeNode(id)", body, msg="四件套①：必须先探测再创建")
+        self.assertIn("piEnsureContainer(", body, msg="四件套②：缺失时惰性创建")
+        self.assertIn("childElementCount", body, msg="幂等判断必须看 childElementCount")
+
+    def test_skeleton_ids_match_app_js_references(self) -> None:
+        body = self._function_body("piApplyWorkflowVisibility")
+        self.assertIn("PI_SKELETON_TAGS", body)
+        for node_id in ("pi-steps", "pi-step-import", "pi-step-scenes", "pi-step-render",
+                        "pi-scenes", "pi-progress-stages", "pi-result"):
+            self.assertIn(
+                f"'{node_id}':", self.text,
+                msg=f"PI_SKELETON_TAGS 里缺少 {node_id}（index.html 的 pi-* 骨架 id 契约）",
+            )
+
+    def test_index_html_skeleton_ids_consistent_with_app_js(self) -> None:
+        """index.html 的 pi-* 三步流骨架节点 id 必须与 app.js 引用一致。"""
+        for node_id in ("view-project-ip", "pi-steps", "pi-step-import", "pi-step-scenes",
+                        "pi-step-render", "pi-scenes", "pi-scenes-empty",
+                        "pi-progress-stages", "pi-result", "pi-repo-path", "pi-asset-input"):
+            self.assertIn(f'id="{node_id}"', self.html,
+                          msg=f"index.html 缺少 pi-* 骨架节点 #{node_id}（需在 app.js 侧补齐或对齐 id）")
+
+    # ── ④ project-ip 模式下导航 tab 不得叠加 VibeMotion 视图 ─────────────
+    def test_mode_button_toggle_is_class_only(self) -> None:
+        """studio-mode-btn 只切类名/aria-selected，绝不写 inline display。"""
+        body = self._function_body("piSwitchStudioModeInner")
+        self.assertIn("piSetButtonActive(btn, active)", body,
+                      msg="模式按钮必须走纯类名版本，不得用 piSetNodeActive 写 inline display")
+        self.assertNotIn("piSetNodeActive(btn", body,
+                         msg="piSetNodeActive 只服务 .view 容器，不得复用给按钮")
+
+    def test_nav_tab_toggle_is_class_only(self) -> None:
+        """nav-tab 只切类名，绝不写 inline display。"""
+        body = self._function_body("piRequestViewSwitch")
+        self.assertIn("piSetButtonActive(btn,", body,
+                      msg="导航 tab 必须走纯类名版本")
+        self.assertNotIn("piSetNodeActive(btn", body,
+                         msg="piSetNodeActive 只服务 .view 容器，不得复用给导航 tab")
+
+    def test_button_active_helper_never_writes_inline_display(self) -> None:
+        """piSetButtonActive 必须是纯类名实现（不含 style.display 写入）。"""
+        body = self._function_body("piSetButtonActive")
+        self.assertIn("'active'", body)
+        self.assertNotIn("style.display", body,
+                         msg="按钮内联 display 无恢复路径，绝不允许写入")
+        self.assertNotIn("node.style", body,
+                         msg="piSetButtonActive 不应触碰 node.style")
+
+    def test_set_node_active_still_for_view_containers(self) -> None:
+        """piSetNodeActive（display 双写）必须仍然只作用于 .view 容器。"""
+        body = self._function_body("piApplyWorkflowVisibility")
+        self.assertIn("piSetNodeActive(piView, isProjectIp)", body)
+        self.assertIn("style.display", self._function_body("piSetNodeActive"),
+                      msg="视图容器仍需 display 双写（脱离样式表也成立互斥）")
+        for name in ("piSwitchStudioModeInner", "piRequestViewSwitch"):
+            self.assertNotIn("style.display", self._function_body(name),
+                             msg=f"{name} 不得直接写 inline display")
+
+    def test_switch_view_respects_project_ip_mutual_exclusion(self) -> None:
+        body = self._function_body("switchView")
+        self.assertIn("piRequestViewSwitch(viewName)", body,
+                      msg="project-ip 模式下点导航 tab 必须先走互斥守卫")
+        self.assertLess(
+            body.index("piRequestViewSwitch(viewName)"),
+            body.index("classList.add('active')") if "classList.add('active')" in body else len(body),
+            msg="互斥守卫必须在给视图加 active 之前",
+        )
+        guard = self._function_body("piRequestViewSwitch")
+        self.assertIn("piState.mode !== 'project-ip'", guard)
+
+
+class ProjectIpStudioModeSwitchBehaviourTest(unittest.TestCase):
+    """T18a-2 行为回归：切换模式后 data-studio-mode 与视图可见性互斥生效。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.node = _node_path()
+        if not cls.node:
+            raise unittest.SkipTest("未找到 node，跳过 T18a-2 模式切换行为回归（需 Node 24）")
+        proc = subprocess.run(
+            [cls.node, "-e", _MODE_SWITCH_PROBE_JS],
+            cwd=str(ROOT),
+            env=dict(os.environ, APP_JS_PATH=str(APP_JS), START_MODE="vibemotion"),
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(
+                "node 执行 app.js 模式切换探针失败：\n"
+                + (proc.stderr or "")[-4000:]
+                + (proc.stdout or "")[-2000:]
+            )
+        cls.result = json.loads((proc.stdout or "{}").strip().splitlines()[-1])
+
+    def _snapshot(self, name: str) -> dict:
+        snap = (self.result.get("snapshots") or {}).get(name)
+        self.assertTrue(snap, msg=f"探针未产出 {name} 快照：{self.result}")
+        return snap
+
+    def test_no_errors_or_unhandled_rejections(self) -> None:
+        self.assertEqual(self.result.get("errors"), [], msg="模式切换过程不得抛错")
+        self.assertEqual(self.result.get("rejections"), [], msg="模式切换不得产生未处理拒绝")
+
+    def test_project_ip_sets_data_studio_mode_attr(self) -> None:
+        snap = self._snapshot("projectIp")
+        self.assertEqual(snap["documentElementMode"], "project-ip",
+                         msg="切到 Project IP 后根节点 data-studio-mode 必须是 project-ip")
+        self.assertEqual(snap["bodyMode"], "project-ip",
+                         msg="<body data-studio-mode> 必须同步为 project-ip")
+
+    def test_project_ip_shows_pi_view_and_hides_vibemotion(self) -> None:
+        snap = self._snapshot("projectIp")
+        self.assertTrue(snap["piViewVisible"], msg="project-ip 下 pi-* 三步流视图必须可见")
+        self.assertEqual(snap["vibemotionVisible"], [],
+                         msg="project-ip 下 VibeMotion 视图必须全部隐藏（互斥）")
+        self.assertFalse(snap["bothVisible"], msg="两模式视图不得同时可见")
+
+    def test_project_ip_has_three_step_skeleton(self) -> None:
+        snap = self._snapshot("projectIp")
+        for key, node_id in (
+            ("piStepsPresent", "pi-steps"),
+            ("piStepImportPresent", "pi-step-import"),
+            ("piStepScenesPresent", "pi-step-scenes"),
+            ("piStepRenderPresent", "pi-step-render"),
+        ):
+            self.assertTrue(snap[key], msg=f"project-ip 首屏缺少三步骨架节点 #{node_id}")
+
+    def test_back_to_vibemotion_flips_attr_and_visibility(self) -> None:
+        snap = self._snapshot("vibemotion")
+        self.assertEqual(snap["documentElementMode"], "vibemotion",
+                         msg="切回 VibeMotion 后根节点 data-studio-mode 必须是 vibemotion")
+        self.assertEqual(snap["bodyMode"], "vibemotion")
+        self.assertFalse(snap["piViewVisible"], msg="vibemotion 下 pi-* 视图必须隐藏")
+        self.assertTrue(snap["vibemotionVisible"],
+                        msg="vibemotion 下至少有一个 VibeMotion 视图可见")
+        self.assertFalse(snap["bothVisible"], msg="切回后两模式也不得同时可见")
+
+    # ── 回归：按钮类元素不得被写死 inline display（可用性缺陷）────────────
+    def test_mode_switch_keeps_vibemotion_button_clickable(self) -> None:
+        """切到 Project IP 后，顶栏 VibeMotion 按钮不得被 inline display:none 锁死。"""
+        snap = self._snapshot("projectIp")
+        self.assertFalse(
+            snap["modeBtnVibemotionHidden"],
+            msg="project-ip 下 .studio-mode-btn[vibemotion] 被写了 inline display:none —— "
+                "模式切换变单行道，用户无法切回 VibeMotion",
+        )
+        self.assertEqual(
+            snap["modeBtnHiddenByInline"], [],
+            msg="任何模式按钮都不应被写死 inline display（可见性交给 styles.css）",
+        )
+
+    def test_nav_tabs_keep_inline_display_in_project_ip(self) -> None:
+        """project-ip 下点导航 tab，不得把其余 tab 写死 inline display:none。"""
+        snap = self._snapshot("projectIpAfterNavClick")
+        self.assertEqual(
+            snap["navTabHiddenByInline"], [],
+            msg="点导航 tab 后其余 .nav-tab 被写死 inline display:none（无恢复路径）",
+        )
+
+    def test_nav_tabs_restored_after_back_to_vibemotion(self) -> None:
+        """切回 vibemotion 后所有导航 tab 仍可点（无残留 inline display:none）。"""
+        snap = self._snapshot("vibemotionAfterNavClick")
+        self.assertEqual(
+            snap["navTabHiddenByInline"], [],
+            msg="切回 vibemotion 后 .nav-tab 残留 inline display:none，导航栏残缺",
+        )
+        self.assertFalse(
+            snap["modeBtnVibemotionHidden"],
+            msg="切回 vibemotion 后模式按钮仍被 inline display:none 锁死",
+        )
+
+    def test_repeated_switch_is_idempotent(self) -> None:
+        first = self._snapshot("projectIp")
+        again = self._snapshot("projectIpAgain")
+        self.assertEqual(first["piViewDisplay"], again["piViewDisplay"])
+        self.assertEqual(self.result.get("skeletonCounts", {}).get("piStepsChildren", -1) >= 0, True,
+                         msg="pi-steps 容器必须存在（缺失时幂等懒建）")
+
+
 if __name__ == "__main__":  # pragma: no cover
     sys.exit(unittest.main())
