@@ -1,15 +1,177 @@
 import React from 'react';
-import {Easing, interpolate, useCurrentFrame, useVideoConfig} from 'remotion';
+import {AbsoluteFill, useCurrentFrame, useVideoConfig} from 'remotion';
+import {EASING, SPRING_CINEMA, easeSpring} from '../motion/primitives';
 import type {Scene} from '../types';
-import type {DirectorShot} from './types';
+import type {
+  ArchetypeComponentProps,
+  CameraMove,
+  DirectorShot,
+  ShotArchetype,
+  VisualPayload,
+} from './types';
+import {SHOT_ARCHETYPES, SHOT_TRANSITIONS, normalizeShotTransitionIn} from './types';
+import type {CanonicalTransitionIn} from './types';
 import type {VisualTheme} from './themes';
-import {GENERATED_SCENES} from './GeneratedScenes';
-import {getFallbackScene} from './FallbackScenes';
+import {KineticHero} from './archetypes/KineticHero';
+import {SplitCompare} from './archetypes/SplitCompare';
+import {MetricSpotlight} from './archetypes/MetricSpotlight';
+import {BentoShowcase} from './archetypes/BentoShowcase';
+import {TimelineFlow} from './archetypes/TimelineFlow';
+import {QuoteCinema} from './archetypes/QuoteCinema';
+import {IsometricDiagram} from './archetypes/IsometricDiagram';
+import {VisualMetaphor} from './archetypes/VisualMetaphor';
+import {accentPulseAt} from './archetypes/shared';
 
-const clamp = {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'} as const;
-const easeOut = Easing.out(Easing.cubic);
+const ARCHETYPE_COMPONENTS: Record<ShotArchetype, React.FC<ArchetypeComponentProps>> = {
+  kinetic_hero: KineticHero,
+  split_compare: SplitCompare,
+  metric_spotlight: MetricSpotlight,
+  bento_showcase: BentoShowcase,
+  timeline_flow: TimelineFlow,
+  quote_cinema: QuoteCinema,
+  isometric_diagram: IsometricDiagram,
+  visual_metaphor: VisualMetaphor,
+};
 
-/** 丝滑逐镜动态舞台：每一镜（每 4–6 秒）呈现专属具象动画，全程顺滑零卡顿、零重复 */
+/** 旧 director_plan.json 未带 archetype 时的 8 原型轮换（天然相邻不重复） */
+const LEGACY_ROTATION: readonly ShotArchetype[] = [
+  'kinetic_hero',
+  'split_compare',
+  'metric_spotlight',
+  'bento_showcase',
+  'timeline_flow',
+  'quote_cinema',
+  'isometric_diagram',
+  'visual_metaphor',
+];
+
+const CAMERA_FALLBACK: Record<ShotArchetype, CameraMove> = {
+  kinetic_hero: 'dolly_in',
+  split_compare: 'pan_soft',
+  metric_spotlight: 'dolly_in',
+  bento_showcase: 'tilt_3d',
+  timeline_flow: 'pan_soft',
+  quote_cinema: 'static_lock',
+  isometric_diagram: 'tilt_3d',
+  visual_metaphor: 'dolly_in',
+};
+
+/** 轻量本地载荷兜底：保证旧分镜 JSON 缺 visualPayload 时也能饱满成画 */
+export const buildLocalFallbackPayload = (shot: DirectorShot, archetype: ShotArchetype): VisualPayload => {
+  const text = (shot.text || '').trim();
+  const phrases = text
+    .split(/[，,。！？!?；;：:\n]+/)
+    .map((p) => p.replace(/^[·\s]+|[·\s]+$/g, '').slice(0, 22))
+    .filter(Boolean);
+  const primary = phrases[0] || text.slice(0, 20) || '核心洞察';
+  const secondary = phrases[1] || primary;
+  const emphasis = (phrases.length ? phrases : [primary]).filter((p) => Array.from(p).length <= 10).slice(0, 3);
+  const safeEmphasis = emphasis.length ? emphasis : [primary.slice(0, 6)];
+
+  const cards = (phrases.length >= 2 ? phrases : [primary, secondary, `${safeEmphasis[0]}的延伸`])
+    .slice(0, 4)
+    .map((p, i) => ({title: Array.from(p).slice(0, 10).join(''), detail: p, tag: `0${i + 1}`}));
+
+  const steps = (phrases.length >= 2 ? phrases : [`理解${primary.slice(0, 6)}`, `拆解${secondary.slice(0, 6)}`, '形成行动闭环'])
+    .slice(0, 4)
+    .map((p) => ({label: Array.from(p).slice(0, 10).join(''), detail: p}));
+
+  const numMatch = text.match(/(\d+(?:\.\d+)?)\s*(%|％|倍|万|亿|秒|次|个)?/);
+  const metric = numMatch
+    ? {value: Number(numMatch[1]), suffix: (numMatch[2] || '').replace('％', '%'), decimals: 0, label: primary, trend: '关键指标'}
+    : {value: 3, suffix: '个核心维度', decimals: 0, label: primary, trend: '结构洞察'};
+
+  return {
+    kicker: `CHAPTER ${String(shot.sceneIndex + 1).padStart(2, '0')}`,
+    headline: Array.from(primary).slice(0, 22).join(''),
+    emphasisWords: safeEmphasis.map((w) => Array.from(w).slice(0, 8).join('')),
+    cards,
+    metric,
+    steps,
+    compareLeft: {
+      title: Array.from(primary).slice(0, 12).join(''),
+      points: (phrases.slice(1).filter((p) => p !== primary).length
+        ? phrases.slice(1).filter((p) => p !== primary)
+        : ['既有经验路径的惯性', '成本被长期低估']
+      ).slice(0, 3),
+    },
+    compareRight: {
+      title: Array.from(secondary).slice(0, 12).join(''),
+      points: (phrases.slice(2).length ? phrases.slice(2) : ['新的行动方向', '建立即时反馈闭环']).slice(0, 3),
+    },
+    quote: {text: text.slice(0, 36) || primary, author: ''},
+    mediaBackdrop: null,
+    motif: archetype === 'visual_metaphor' ? 'orbit' : '',
+  };
+};
+
+export type ShotPresentation = {
+  archetype: ShotArchetype;
+  transitionIn: CanonicalTransitionIn;
+  cameraMove: CameraMove;
+  payload: VisualPayload;
+};
+
+/** 统一解析新版/旧版镜头字段，返回非空的安全视觉调度参数（纯函数） */
+export const resolveShotPresentation = (shot: DirectorShot, globalShotIndex: number): ShotPresentation => {
+  const archetype: ShotArchetype =
+    shot.archetype && (SHOT_ARCHETYPES as readonly string[]).includes(shot.archetype)
+      ? shot.archetype
+      : LEGACY_ROTATION[globalShotIndex % LEGACY_ROTATION.length];
+
+  const fallback = buildLocalFallbackPayload(shot, archetype);
+  const mergedPayload: VisualPayload = shot.visualPayload
+    ? {...fallback, ...shot.visualPayload}
+    : fallback;
+
+  const transitionIn: CanonicalTransitionIn =
+    shot.transitionIn
+      ? normalizeShotTransitionIn(shot.transitionIn)
+      : SHOT_TRANSITIONS[globalShotIndex % SHOT_TRANSITIONS.length];
+
+  const cameraMove: CameraMove = shot.cameraMove ?? CAMERA_FALLBACK[archetype];
+
+  return {archetype, transitionIn, cameraMove, payload: mergedPayload};
+};
+
+/** 运镜容器：全部走物理弹簧与非线性曲线，不使用 opacity 淡入淡出 */
+const CameraRig: React.FC<{
+  move: CameraMove;
+  durationInFrames: number;
+  children: React.ReactNode;
+}> = ({move, durationInFrames, children}) => {
+  const frame = useCurrentFrame();
+  const {fps} = useVideoConfig();
+  const dur = Math.max(1, durationInFrames);
+  const progress = easeSpring(frame, fps, SPRING_CINEMA, 0, Math.min(dur, 42));
+  const remain = 1 - progress;
+  const slowDrift = frame / dur;
+
+  let transform = '';
+  switch (move) {
+    case 'pan_soft':
+      transform = `translate3d(${(remain * 44 - slowDrift * 12).toFixed(2)}px, 0, 0) scale(${(1 + 0.018 * (1 - slowDrift)).toFixed(4)})`;
+      break;
+    case 'tilt_3d':
+      transform = `perspective(1600px) rotateX(${(remain * 9).toFixed(3)}deg) rotateY(${(-remain * 7).toFixed(3)}deg) scale(${(0.97 + 0.03 * progress + 0.012 * slowDrift).toFixed(4)})`;
+      break;
+    case 'static_lock':
+      transform = `scale(${(1 + 0.008 * EASING.cinema(slowDrift)).toFixed(4)})`;
+      break;
+    case 'dolly_in':
+    default:
+      transform = `scale(${(0.94 + 0.06 * progress + 0.018 * slowDrift).toFixed(4)}) translateY(${(-remain * 18).toFixed(2)}px)`;
+      break;
+  }
+
+  return (
+    <AbsoluteFill style={{transform, transformOrigin: '50% 50%', willChange: 'transform'}}>
+      {children}
+    </AbsoluteFill>
+  );
+};
+
+/** 丝滑电影级镜头舞台：按 shot.archetype 全屏调度 8 套原型，废除固定 PPT 舞台框。 */
 export const ShotStage: React.FC<{
   scene: Scene;
   shot: DirectorShot;
@@ -17,127 +179,26 @@ export const ShotStage: React.FC<{
   totalShots: number;
   domain?: string;
   theme: VisualTheme;
-}> = ({scene, shot, globalShotIndex, totalShots, domain, theme}) => {
+}> = ({shot, globalShotIndex, totalShots, theme}) => {
   const frame = useCurrentFrame();
-  const {fps} = useVideoConfig();
-  const dur = Math.max(1, shot.durationInFrames);
-
-  // 丝滑柔和的入场与离场（12 帧三次方缓出，无突兀跳变）
-  const enter = interpolate(frame, [0, 14], [0, 1], {...clamp, easing: easeOut});
-  const exit = interpolate(frame, [dur - 10, dur], [1, 0], clamp);
-  const opacity = Math.min(enter, exit);
-
-  // 极轻微的电影连续推镜（全程平滑 1.00 -> 1.028，绝不抽搐）
-  const smoothScale = interpolate(frame, [0, dur], [1.0, 1.028], clamp);
-  const enterShiftY = interpolate(enter, [0, 1], [18, 0]);
-
-  const BespokeAnim = GENERATED_SCENES[shot.id];
-  const AnimComp = BespokeAnim ?? getFallbackScene(globalShotIndex, domain);
-
-  const isOpening = globalShotIndex === 0;
-  const titleShift = interpolate(frame, [0, 18], [26, 0], {...clamp, easing: easeOut});
-  const titleOpacity = interpolate(frame, [0, 16], [0, 1], clamp);
+  const pres = resolveShotPresentation(shot, globalShotIndex);
+  const ArchetypeComp = ARCHETYPE_COMPONENTS[pres.archetype];
+  const pulse = accentPulseAt(frame, shot.beatAccentFrames);
+  const beatScale = 1 + pulse * 0.005;
 
   return (
-    <div
-      style={{
-        position: 'absolute',
-        inset: 0,
-        opacity,
-        transform: `translateY(${enterShiftY}px)`,
-      }}
-    >
-      {/* 顶部极简章节与动态标题区（不遮挡下方主动画舞台，也不和字幕重复长段旁白） */}
-      <div
-        style={{
-          position: 'absolute',
-          top: 84,
-          left: 112,
-          right: 112,
-          display: 'flex',
-          alignItems: 'flex-end',
-          justifyContent: 'space-between',
-          opacity: titleOpacity,
-          transform: `translateY(${titleShift}px)`,
-          zIndex: 12,
-        }}
-      >
-        <div>
-          <div style={{display: 'flex', alignItems: 'center', gap: 12, marginBottom: 8}}>
-            <span
-              style={{
-                width: 28,
-                height: 3,
-                borderRadius: 2,
-                background: theme.accent,
-                display: 'inline-block',
-              }}
-            />
-            <span
-              style={{
-                fontFamily: theme.fontMono,
-                fontSize: 13.5,
-                fontWeight: 700,
-                letterSpacing: 2.5,
-                color: theme.accent,
-              }}
-            >
-              {String(shot.sceneIndex + 1).padStart(2, '0')} · {isOpening ? 'OPENING' : scene.type.toUpperCase()}
-            </span>
-            {scene.subtitle ? (
-              <span style={{fontFamily: theme.fontBody, fontSize: 18, color: theme.muted}}>
-                — {scene.subtitle}
-              </span>
-            ) : null}
-          </div>
-          <h1
-            style={{
-              margin: 0,
-              fontFamily: theme.fontDisplay,
-              fontSize: isOpening ? 62 : 46,
-              fontWeight: 850,
-              color: theme.text,
-              lineHeight: 1.15,
-              letterSpacing: -0.5,
-            }}
-          >
-            {scene.title}
-          </h1>
-        </div>
-
-        <div
-          style={{
-            fontFamily: theme.fontMono,
-            fontSize: 13,
-            letterSpacing: 2,
-            color: theme.muted,
-            paddingBottom: 6,
-          }}
-        >
-          SHOT {String(globalShotIndex + 1).padStart(2, '0')} / {String(totalShots).padStart(2, '0')}
-        </div>
-      </div>
-
-      {/* 中央宽幅 1200×540 专属逐帧程序化动画舞台 */}
-      <div
-        style={{
-          position: 'absolute',
-          left: 110,
-          right: 110,
-          top: 210,
-          bottom: 148,
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          transform: `scale(${smoothScale})`,
-          transformOrigin: '50% 50%',
-          zIndex: 6,
-        }}
-      >
-        <svg width="100%" height="100%" viewBox="0 0 1200 540" style={{overflow: 'visible', display: 'block'}}>
-          <AnimComp frame={frame} duration={dur} fps={fps} theme={theme} />
-        </svg>
-      </div>
-    </div>
+    <AbsoluteFill style={{overflow: 'hidden', transform: `scale(${beatScale.toFixed(4)})`}}>
+      <CameraRig move={pres.cameraMove} durationInFrames={shot.durationInFrames}>
+        <ArchetypeComp
+          shot={shot}
+          payload={pres.payload}
+          theme={theme}
+          globalShotIndex={globalShotIndex}
+          totalShots={totalShots}
+        />
+      </CameraRig>
+    </AbsoluteFill>
   );
 };
+
+export default ShotStage;

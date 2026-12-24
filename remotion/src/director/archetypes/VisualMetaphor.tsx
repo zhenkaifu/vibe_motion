@@ -9,7 +9,7 @@ import {KickerLabel, useAccentPulse} from './shared';
 const clamp = {extrapolateLeft: 'clamp', extrapolateRight: 'clamp'} as const;
 
 /** 无底图时的高精分层几何光影母题（多层渐变、软光斑、细金线，绝非单层描边简笔画） */
-const GeometricMotif: React.FC<{motif: string; theme: VisualTheme; progress: number}> = ({motif, theme, progress}) => {
+const GeometricMotif: React.FC<{motif: string; theme: VisualTheme; progress: number; uid: string}> = ({motif, theme, progress, uid}) => {
   const rot = interpolate(progress, [0, 1], [-6, 4], {easing: Easing.inOut(Easing.sin)});
   const accent = theme.accent;
   const second = theme.accentSecondary;
@@ -18,11 +18,11 @@ const GeometricMotif: React.FC<{motif: string; theme: VisualTheme; progress: num
     return (
       <svg width="1920" height="1080" viewBox="0 0 1920 1080" style={{position: 'absolute', inset: 0}}>
         <defs>
-          <linearGradient id="vm-wave-a" x1="0" y1="0" x2="1" y2="1">
+          <linearGradient id={`vm-wave-a-${uid}`} x1="0" y1="0" x2="1" y2="1">
             <stop offset="0%" stopColor={accent} stopOpacity={theme.isLight ? 0.42 : 0.55} />
             <stop offset="100%" stopColor={second} stopOpacity={0} />
           </linearGradient>
-          <linearGradient id="vm-wave-b" x1="0" y1="0" x2="1" y2="0">
+          <linearGradient id={`vm-wave-b-${uid}`} x1="0" y1="0" x2="1" y2="0">
             <stop offset="0%" stopColor={second} stopOpacity={0} />
             <stop offset="65%" stopColor={accent} stopOpacity={0.35} />
             <stop offset="100%" stopColor={accent} stopOpacity={0} />
@@ -34,7 +34,7 @@ const GeometricMotif: React.FC<{motif: string; theme: VisualTheme; progress: num
             <path
               key={i}
               d={`M -80 ${y} C 360 ${y - 210}, 820 ${y + 180}, 1320 ${y - 60} S 1820 ${y - 160}, 2020 ${y - 40} L 2020 1180 L -80 1180 Z`}
-              fill="url(#vm-wave-a)"
+              fill={`url(#vm-wave-a-${uid})`}
               opacity={0.55 - i * 0.07}
             />
           );
@@ -42,7 +42,7 @@ const GeometricMotif: React.FC<{motif: string; theme: VisualTheme; progress: num
         <path
           d="M -60 520 C 420 290, 920 700, 1460 430 S 1840 360, 2020 390"
           fill="none"
-          stroke="url(#vm-wave-b)"
+          stroke={`url(#vm-wave-b-${uid})`}
           strokeWidth="3"
         />
       </svg>
@@ -53,19 +53,19 @@ const GeometricMotif: React.FC<{motif: string; theme: VisualTheme; progress: num
     return (
       <svg width="1920" height="1080" viewBox="0 0 1920 1080" style={{position: 'absolute', inset: 0}}>
         <defs>
-          <linearGradient id="vm-prism-face" x1="0" y1="0" x2="1" y2="1">
+          <linearGradient id={`vm-prism-face-${uid}`} x1="0" y1="0" x2="1" y2="1">
             <stop offset="0%" stopColor="#ffffff" stopOpacity={theme.isLight ? 0.55 : 0.24} />
             <stop offset="100%" stopColor={accent} stopOpacity={0.08} />
           </linearGradient>
-          <linearGradient id="vm-beam" x1="0" y1="0" x2="1" y2="0">
+          <linearGradient id={`vm-beam-${uid}`} x1="0" y1="0" x2="1" y2="0">
             <stop offset="0%" stopColor={accent} stopOpacity={0} />
             <stop offset="55%" stopColor={accent} stopOpacity={0.45} />
             <stop offset="100%" stopColor={second} stopOpacity={0.1} />
           </linearGradient>
         </defs>
-        <polygon points="0,560 760,430 1180,330" fill="url(#vm-beam)" opacity={0.85} />
+        <polygon points="0,560 760,430 1180,330" fill={`url(#vm-beam-${uid})`} opacity={0.85} />
         <g transform={`rotate(${rot.toFixed(2)} 1260 460)`}>
-          <polygon points="1260,170 1010,700 1510,700" fill="url(#vm-prism-face)" stroke={textAlpha(accent, 0.55)} strokeWidth="1.6" />
+          <polygon points="1260,170 1010,700 1510,700" fill={`url(#vm-prism-face-${uid})`} stroke={textAlpha(accent, 0.55)} strokeWidth="1.6" />
           <line x1="1260" y1="170" x2="1260" y2="700" stroke={textAlpha(accent, 0.28)} strokeWidth="1" />
         </g>
         {[0, 1, 2, 3].map((i) => (
@@ -84,22 +84,22 @@ const GeometricMotif: React.FC<{motif: string; theme: VisualTheme; progress: num
     return (
       <svg width="1920" height="1080" viewBox="0 0 1920 1080" style={{position: 'absolute', inset: 0}}>
         <defs>
-          <radialGradient id="vm-sun" cx="50%" cy="50%" r="50%">
+          <radialGradient id={`vm-sun-${uid}`} cx="50%" cy="50%" r="50%">
             <stop offset="0%" stopColor={theme.accentBright} stopOpacity={0.9} />
             <stop offset="45%" stopColor={accent} stopOpacity={0.45} />
             <stop offset="100%" stopColor={accent} stopOpacity={0} />
           </radialGradient>
-          <linearGradient id="vm-haze" x1="0" y1="0" x2="0" y2="1">
+          <linearGradient id={`vm-haze-${uid}`} x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stopColor={accent} stopOpacity={0.22} />
             <stop offset="100%" stopColor={accent} stopOpacity={0} />
           </linearGradient>
         </defs>
-        <circle cx="1320" cy="480" r="390" fill="url(#vm-sun)" />
+        <circle cx="1320" cy="480" r="390" fill={`url(#vm-sun-${uid})`} />
         {[0, 1, 2, 3].map((i) => (
           <path
             key={i}
             d={`M -60 ${740 + i * 65} C 420 ${620 + i * 60}, 920 ${790 + i * 45}, 1980 ${640 + i * 70} L 1980 1140 L -60 1140 Z`}
-            fill="url(#vm-haze)"
+            fill={`url(#vm-haze-${uid})`}
             opacity={0.85 - i * 0.15}
           />
         ))}
@@ -127,13 +127,13 @@ const GeometricMotif: React.FC<{motif: string; theme: VisualTheme; progress: num
     <div style={{position: 'absolute', inset: 0, transform: `rotate(${rot.toFixed(2)}deg)`, transformOrigin: '68% 44%'}}>
       <svg width="1920" height="1080" viewBox="0 0 1920 1080" style={{position: 'absolute', inset: 0}}>
         <defs>
-          <radialGradient id="vm-core" cx="50%" cy="50%" r="50%">
+          <radialGradient id={`vm-core-${uid}`} cx="50%" cy="50%" r="50%">
             <stop offset="0%" stopColor={theme.accentBright} stopOpacity={0.95} />
             <stop offset="35%" stopColor={accent} stopOpacity={0.5} />
             <stop offset="100%" stopColor={accent} stopOpacity={0} />
           </radialGradient>
         </defs>
-        <circle cx="1290" cy="470" r="360" fill="url(#vm-core)" />
+        <circle cx="1290" cy="470" r="360" fill={`url(#vm-core-${uid})`} />
         {[130, 215, 300, 385].map((r, i) => (
           <g key={r} transform={`rotate(${i * 24} 1290 470)`}>
             <ellipse
@@ -206,7 +206,7 @@ export const VisualMetaphor: React.FC<ArchetypeComponentProps> = ({shot, payload
           willChange: 'transform',
         }}
       >
-        {src ? <Img src={src} style={{width: '100%', height: '100%', objectFit: 'cover'}} /> : <GeometricMotif motif={payload.motif || 'orbit'} theme={theme} progress={progress} />}
+        {src ? <Img src={src} style={{width: '100%', height: '100%', objectFit: 'cover'}} /> : <GeometricMotif motif={payload.motif || 'orbit'} theme={theme} progress={progress} uid={shot.id.replace(/[^a-zA-Z0-9_-]/g, '')} />}
       </div>
 
       {/* 中层：电影方向性渐变遮罩，给文字留出干净阅读面 */}
