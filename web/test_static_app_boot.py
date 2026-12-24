@@ -1843,5 +1843,146 @@ class ProjectIpVoiceCloneWiringTest(unittest.TestCase):
                       msg="干声上限需与服务端 VOICE_SAMPLE_MAX_BYTES 对齐")
 
 
+class VibeMotionAestheticPreviewWiringTest(unittest.TestCase):
+    """T23b2 回归：4 套画风选择同步、原型/转场徽章与关键帧接触表交互。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = APP_JS.read_text(encoding="utf-8")
+        cls.css = STYLES_CSS.read_text(encoding="utf-8")
+
+    def test_four_canonical_styles_declared(self) -> None:
+        block = self.text.split("const VM_PREMIUM_STYLES = [", 1)[1].split("];", 1)[0]
+        for style_id in ("vox_magazine", "apple_minimal", "black_gold_cinema", "deep_space_tech"):
+            self.assertIn(f"id: '{style_id}'", block)
+        self.assertEqual(block.count("id: '"), 4, "高审美画风卡片必须恰好为 4 套")
+
+    def test_endpoints_entrypoints_and_labels_present(self) -> None:
+        self.assertIn("'/api/vibemotion/preview-stills'", self.text)
+        self.assertIn("关键帧审美预览", self.text)
+        for fn in (
+            "ensureVmAestheticStudio",
+            "selectVmAestheticStyle",
+            "runVmKeyframePreview",
+            "renderVmContactSheet",
+            "vmShotBadgesHtml",
+        ):
+            self.assertIn(f"function {fn}", self.text)
+        for key in ("kinetic_hero", "split_compare", "metric_spotlight", "bento_showcase",
+                    "timeline_flow", "quote_cinema", "isometric_diagram", "visual_metaphor"):
+            self.assertIn(key, self.text)
+
+    def test_syncs_visual_style_state_fields(self) -> None:
+        block = self.text.split("function selectVmAestheticStyle(styleId) {", 1)[1].split("\n}", 1)[0]
+        for field in ("state.workspaceVisualStyle", "state.creatorVisualStyle", "state.extractorVisualStyle"):
+            self.assertIn(field, block)
+
+    def test_vm_css_scoped_and_no_pi_or_cold_leak(self) -> None:
+        block = self.css.split("T23b1：VibeMotion", 1)[1]
+        for cls_name in (".vm-style-grid", ".vm-style-card", ".vm-badge", ".vm-contact-sheet", ".vm-skeleton-card", ".vm-error-banner"):
+            self.assertIn(cls_name, block)
+        for cold in ("#5E6AD2", "#0B0D12"):
+            self.assertNotIn(cold, block)
+        # 新增 vm-* 规则绝不包含未作用域的 pi- 选择器
+        self.assertNotIn("pi-card", block)
+        self.assertNotIn("pi-panel", block)
+
+    def test_node_behaviour_style_sync_and_preview_states(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("未找到 node，跳过行为回归")
+        # 复用同一套最小 DOM stub 前半段，替换其结尾执行逻辑
+        stub_prefix = _STUB_JS.split("try {\n  vm.runInContext(code", 1)[0]
+        tail = r"""
+(async () => {
+  const out = { errors: [] };
+  try {
+    vm.runInContext(code, sandbox, { filename: 'app.js' });
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+
+    const st = vm.runInContext('state', sandbox);
+    // 1. 选择画风同步 visualStyle 状态
+    out.selectedOk = sandbox.selectVmAestheticStyle('vox_magazine');
+    out.syncedStyles = [
+      st.creatorVisualStyle,
+      st.extractorVisualStyle,
+      st.workspaceVisualStyle,
+    ];
+    out.gridHasActive = String(documentStub.getElementById('vmStyleGrid').innerHTML || '').indexOf('vox_magazine') !== -1;
+
+    // 2. 徽章渲染
+    out.badgesHtml = sandbox.vmShotBadgesHtml({ archetype: 'metric_spotlight', transitionIn: 'light-sweep' }, 0, false);
+
+    // 3. 预览成功路径（捕获请求 URL / method / body）
+    let captured = null;
+    sandbox.fetch = async (url, init) => {
+      captured = { url: String(url), method: init && init.method, body: JSON.parse((init && init.body) || '{}') };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          items: [
+            { url: '/api/vibemotion/preview-stills/vm-preview-abcdef123456-f25.png', frame: 25, archetype: 'kinetic_hero' },
+            { url: '/api/vibemotion/preview-stills/vm-preview-abcdef123456-f180.png', frame: 180, archetype: 'split_compare' },
+          ],
+        }),
+      };
+    };
+    await sandbox.runVmKeyframePreview();
+    out.captured = captured;
+    out.successError = st.vmPreviewError || '';
+    out.contactSheetHtml = String(documentStub.getElementById('vmContactSheet').innerHTML || '');
+
+    // 4. 预览失败路径：明确错误 + 重试入口
+    sandbox.fetch = async () => ({
+      ok: false,
+      status: 500,
+      json: async () => ({ error: '第 25 帧 Remotion 渲染失败：退出码 1' }),
+    });
+    await sandbox.runVmKeyframePreview();
+    out.failError = st.vmPreviewError || '';
+    out.feedbackHtml = String(documentStub.getElementById('vmPreviewFeedback').innerHTML || '');
+    out.loadingAfter = Boolean(st.vmPreviewLoading);
+  } catch (err) {
+    out.errors.push(String((err && err.stack) || err));
+  }
+  console.log('RESULT_JSON:' + JSON.stringify(out));
+  process.exit(0);
+})();
+"""
+        proc = subprocess.run(
+            [node, "-e", stub_prefix + tail],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=dict(os.environ, APP_JS_PATH=str(APP_JS)),
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        marker = "RESULT_JSON:"
+        line = next((ln for ln in proc.stdout.splitlines() if ln.startswith(marker)), None)
+        self.assertIsNotNone(line, msg=f"缺少结果输出：{proc.stdout}\n{proc.stderr}")
+        data = json.loads(line[len(marker):])
+        self.assertEqual(data["errors"], [])
+        self.assertTrue(data["selectedOk"])
+        self.assertEqual(data["syncedStyles"], ["vox_magazine"] * 3)
+        self.assertTrue(data["gridHasActive"])
+        self.assertIn("指标聚焦", data["badgesHtml"])
+        self.assertIn("光带扫掠", data["badgesHtml"])
+
+        self.assertIsNotNone(data["captured"])
+        self.assertTrue(data["captured"]["url"].endswith("/api/vibemotion/preview-stills"))
+        self.assertEqual(data["captured"]["method"], "POST")
+        self.assertEqual(data["captured"]["body"]["theme"], "vox_magazine")
+        self.assertEqual(data["successError"], "")
+        self.assertIn("vm-frame-card", data["contactSheetHtml"])
+        self.assertIn("FRAME 180", data["contactSheetHtml"])
+
+        self.assertIn("Remotion", data["failError"])
+        self.assertIn("vm-error-banner", data["feedbackHtml"])
+        self.assertIn("vmPreviewRetryBtn", data["feedbackHtml"])
+        self.assertFalse(data["loadingAfter"])
+
+
 if __name__ == "__main__":  # pragma: no cover
     sys.exit(unittest.main())

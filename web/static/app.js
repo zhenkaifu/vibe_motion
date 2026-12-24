@@ -1378,17 +1378,22 @@ function renderThemePicker(containerId, currentValue, onSelect) {
 function renderThemePickers() {
   renderThemePicker('creatorThemePicker', state.creatorVisualStyle, (id) => {
     state.creatorVisualStyle = id;
+    vmSyncFromExistingStylePicker(id);
   });
   renderThemePicker('extractorThemePicker', state.extractorVisualStyle, (id) => {
     state.extractorVisualStyle = id;
+    vmSyncFromExistingStylePicker(id);
   });
+  if (typeof renderVmStyleGrid === 'function') renderVmStyleGrid();
 }
 
 function populateWorkspaceThemeSelect() {
   state.workspaceVisualStyle = state.activeTemplate?.styleProfile?.visualStyle || 'auto';
   renderThemePicker('wsThemePicker', state.workspaceVisualStyle, (id) => {
     state.workspaceVisualStyle = id;
+    vmSyncFromExistingStylePicker(id);
   });
+  if (typeof renderVmStyleGrid === 'function') renderVmStyleGrid();
 }
 
 async function loadSkills() {
@@ -1844,10 +1849,12 @@ function renderJobMonitor(job) {
               <span class="scene-result-beat">强拍 ${fmtSec(ba.actualStartSec)}–${fmtSec(ba.actualEndSec)}</span>
             </div>
             <p class="scene-result-text">${esc(s.narration)}</p>
+            ${typeof vmShotBadgesHtml === 'function' ? vmShotBadgesHtml(s, idx, true) : ''}
           </div>
         `;
       })
       .join('');
+    if (typeof renderVmJobShotBadges === 'function') renderVmJobShotBadges(job);
   } else {
     resultArea.classList.add('hidden');
   }
@@ -6360,5 +6367,459 @@ piDeferUntilDeclarations(bindProjectIpManageButton);
 // ── 启动（必须位于所有模块级 const/let 声明之后，避免 TDZ）────────────────────
 // 先把延后的模块级绑定入口跑完（此刻所有 const/let 均已求值，绝无 TDZ），
 // 再进 boot()。顺序很重要：boot() → bindEvents() 依赖这些绑定已就位。
+// ── VibeMotion 高审美画风选择与关键帧审美预览（T23b2）────────────────────────
+// 4 套精调电影级画风 ↔ visualStyle 状态双向同步；archetype / transitionIn 徽章；
+// 调用 POST /api/vibemotion/preview-stills 渲染多镜 Contact Sheet（含加载骨架、
+// 明确中文错误诊断与一键重试）。全部 DOM 操作做存在性探测与幂等惰性创建。
+const VM_PREMIUM_STYLES = [
+  {
+    id: 'vox_magazine',
+    name: 'Vox 杂志科普',
+    meta: '暖纸朱砂 · 杂志衬线',
+    desc: '复古暖纸肌理与墨黑衬线大字，朱砂红点睛，适合人文与商业科普',
+    swatches: ['#F6F1E7', '#FFFDF8', '#D93B22', '#B87A1E'],
+    isLight: true,
+  },
+  {
+    id: 'apple_minimal',
+    name: 'Apple 极简白',
+    meta: '纯净柔白 · 精密留白',
+    desc: '纯净柔白与碳黑无衬线字体，钴蓝微光点睛，克制而精密的产品级质感',
+    swatches: ['#F7F8FA', '#FFFFFF', '#2563EB', '#0EA5E9'],
+    isLight: true,
+  },
+  {
+    id: 'black_gold_cinema',
+    name: '黑金电影',
+    meta: '深黑鎏金 · 影院仪式感',
+    desc: '深邃黑场搭配香槟金高光与胶片颗粒，大画幅电影叙事与仪式感首选',
+    swatches: ['#0C0A07', '#241B10', '#E8BC66', '#F6E2B3'],
+    isLight: false,
+  },
+  {
+    id: 'deep_space_tech',
+    name: '深空科技',
+    meta: '深空蓝青 · 未来算力',
+    desc: '深空蓝黑底与青蓝流体光网，通透玻璃拟态，硬核科技与 AI 主题首选',
+    swatches: ['#060D1F', '#10254A', '#38BDF8', '#22D3EE'],
+    isLight: false,
+  },
+];
+
+const VM_STYLE_ALIAS_MAP = {
+  'vox_magazine': 'vox_magazine',
+  'vox-editorial': 'vox_magazine',
+  'apple_minimal': 'apple_minimal',
+  'minimal-white': 'apple_minimal',
+  'black_gold_cinema': 'black_gold_cinema',
+  'black-gold': 'black_gold_cinema',
+  'deep_space_tech': 'deep_space_tech',
+  'cyber-studio': 'deep_space_tech',
+};
+
+const VM_ARCHETYPE_LABELS = {
+  kinetic_hero: '开场大字',
+  split_compare: '双栏对照',
+  metric_spotlight: '指标聚焦',
+  bento_showcase: 'Bento 矩阵',
+  timeline_flow: '时间流线',
+  quote_cinema: '电影金句',
+  isometric_diagram: '等轴架构',
+  visual_metaphor: '意象隐喻',
+};
+
+const VM_TRANSITION_LABELS = {
+  'mask-wipe': '遮罩擦除',
+  'zoom-through': '对穿推进',
+  'light-sweep': '光带扫掠',
+  'cross-slide': '错位对滑',
+};
+
+const VM_ARCHETYPE_FALLBACK_ORDER = [
+  'kinetic_hero', 'split_compare', 'metric_spotlight', 'bento_showcase',
+  'timeline_flow', 'quote_cinema', 'isometric_diagram', 'visual_metaphor',
+];
+
+const VM_TRANSITION_FALLBACK_ORDER = ['mask-wipe', 'zoom-through', 'light-sweep', 'cross-slide'];
+const VM_PREVIEW_TIMEOUT_MS = 240000;
+
+function vmSafeEl(id) {
+  if (typeof document === 'undefined' || !document || typeof document.getElementById !== 'function') return null;
+  try {
+    return document.getElementById(id) || null;
+  } catch (err) {
+    return null;
+  }
+}
+
+function vmCanonicalStyleId(value) {
+  if (typeof value !== 'string') return '';
+  const key = value.trim();
+  return VM_STYLE_ALIAS_MAP[key] || '';
+}
+
+function vmCurrentStyleId() {
+  return (
+    vmCanonicalStyleId(state.vmAestheticStyle) ||
+    vmCanonicalStyleId(state.workspaceVisualStyle) ||
+    'black_gold_cinema'
+  );
+}
+
+function vmArchetypeLabel(value) {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  return VM_ARCHETYPE_LABELS[value.trim()] || '';
+}
+
+function vmTransitionLabel(value) {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  const norm = value.trim().toLowerCase().replace(/_/g, '-');
+  return VM_TRANSITION_LABELS[norm] || '';
+}
+
+/** 分镜构图原型 / 转场徽章 HTML（仅使用 vm-* 类，不触碰 pi-*）。 */
+function vmShotBadgesHtml(shot, index = 0, withFallback = false) {
+  const item = shot && typeof shot === 'object' ? shot : {};
+  const arche = (item.archetype && vmArchetypeLabel(item.archetype)) ||
+    (withFallback ? VM_ARCHETYPE_LABELS[VM_ARCHETYPE_FALLBACK_ORDER[Math.abs(index) % VM_ARCHETYPE_FALLBACK_ORDER.length]] : '');
+  const trans = (item.transitionIn && vmTransitionLabel(item.transitionIn)) ||
+    (withFallback ? VM_TRANSITION_LABELS[VM_TRANSITION_FALLBACK_ORDER[Math.abs(index) % VM_TRANSITION_FALLBACK_ORDER.length]] : '');
+  const badges = [];
+  if (arche) {
+    badges.push(`<span class="vm-badge vm-badge-archetype" data-archetype="${esc(item.archetype || '')}">构图 · ${esc(arche)}</span>`);
+  }
+  if (trans) {
+    badges.push(`<span class="vm-badge vm-badge-transition" data-transition="${esc(item.transitionIn || '')}">转场 · ${esc(trans)}</span>`);
+  }
+  if (!badges.length) return '';
+  return `<div class="vm-shot-badges">${badges.join('')}</div>`;
+}
+
+/** 渲染多镜关键帧接触表（Contact Sheet）。 */
+function renderVmContactSheet(items) {
+  const box = vmSafeEl('vmContactSheet');
+  if (!box) return;
+  const list = Array.isArray(items) ? items.filter((it) => it && it.url) : [];
+  if (!list.length) {
+    box.innerHTML = '';
+    return;
+  }
+  box.innerHTML = list
+    .map((item, idx) => {
+      const archeLabel = vmArchetypeLabel(item.archetype) || '镜头关键帧';
+      const frameNo = typeof item.frame === 'number' ? item.frame : idx;
+      const url = `${item.url}${item.url.includes('?') ? '&' : '?'}v=${frameNo}`;
+      return `
+        <article class="vm-frame-card" data-frame="${esc(String(frameNo))}">
+          <a class="vm-frame-thumb-link" href="${esc(url)}" target="_blank" rel="noopener" title="在新窗口查看原始尺寸关键帧">
+            <img class="vm-frame-thumb" src="${esc(url)}" loading="lazy" alt="第 ${esc(String(frameNo))} 帧 · ${esc(archeLabel)}" />
+          </a>
+          <div class="vm-frame-caption">
+            <span class="vm-badge vm-badge-archetype">${esc(archeLabel)}</span>
+            <span class="vm-frame-tag">FRAME ${esc(String(frameNo))}</span>
+          </div>
+        </article>`;
+    })
+    .join('');
+}
+
+/** 渲染加载骨架 / 错误横幅（带重试按钮）/ 状态栏文案。 */
+function renderVmPreviewFeedback() {
+  const feedback = vmSafeEl('vmPreviewFeedback');
+  const statusEl = vmSafeEl('vmPreviewStatus');
+  const btn = vmSafeEl('vmPreviewStillsBtn');
+  const loading = Boolean(state.vmPreviewLoading);
+  const errorText = state.vmPreviewError || '';
+
+  if (btn) {
+    btn.disabled = loading;
+    btn.textContent = loading ? '正在渲染关键帧…' : '🎬 关键帧审美预览';
+  }
+  if (statusEl) {
+    statusEl.classList.remove('loading', 'error', 'success');
+    if (loading) {
+      statusEl.classList.add('loading');
+      statusEl.textContent = `正在按「${VM_PREMIUM_STYLES.find((s) => s.id === vmCurrentStyleId())?.name || ''}」渲染多镜关键帧（每帧真实调用 Remotion 出图，约需 15~40 秒）…`;
+    } else if (errorText) {
+      statusEl.classList.add('error');
+      statusEl.textContent = '关键帧预览生成失败，可点击右侧按钮重试';
+    } else if (Array.isArray(state.vmPreviewItems) && state.vmPreviewItems.length) {
+      statusEl.classList.add('success');
+      statusEl.textContent = `已生成 ${state.vmPreviewItems.length} 张关键帧静帧，点击缩略图可查看原图。`;
+    } else {
+      statusEl.textContent = '基于当前导演分镜抽取最多 6 个代表原型镜头，真实渲染 1080p 关键帧供审美把关。';
+    }
+  }
+
+  if (!feedback) return;
+  if (loading) {
+    feedback.innerHTML = `<div class="vm-skeleton-grid">${Array.from({ length: 6 })
+      .map(() => '<div class="vm-skeleton-card" aria-hidden="true"></div>')
+      .join('')}</div>`;
+    return;
+  }
+  if (errorText) {
+    feedback.innerHTML = `
+      <div class="vm-error-banner" role="alert">
+        <span>关键帧预览失败：${esc(errorText)}</span>
+        <button type="button" class="btn btn-ghost btn-sm" id="vmPreviewRetryBtn">↻ 重新生成预览</button>
+      </div>`;
+    const retry = vmSafeEl('vmPreviewRetryBtn');
+    if (retry && retry.dataset && retry.dataset.vmRetryBound !== '1') {
+      retry.dataset.vmRetryBound = '1';
+      retry.addEventListener('click', () => {
+        runVmKeyframePreview();
+      });
+    }
+    return;
+  }
+  feedback.innerHTML = '';
+}
+
+/** 惰性创建并挂载关键帧审美预览面板（幂等、节点缺失安全兜底）。 */
+function ensureVmAestheticStudio() {
+  let section = vmSafeEl('vmAestheticStudio');
+  if (section && section.dataset && section.dataset.vmBuilt === '1') return section;
+  if (typeof document === 'undefined' || !document || !document.body) return section || null;
+
+  try {
+    if (!section) {
+      section = document.createElement('section');
+      section.id = 'vmAestheticStudio';
+      section.className = 'vm-aesthetic-panel';
+      section.setAttribute('data-vm-preview-root', '1');
+    }
+    section.innerHTML = `
+      <div class="vm-aesthetic-head">
+        <div>
+          <h3 class="vm-aesthetic-title">电影级画风与关键帧审美预览</h3>
+          <p class="vm-aesthetic-subtitle">四套精调视觉主题共享 Cinema Motion Engine：8 套全屏构图原型、电影转场与流体光网实时切换。</p>
+        </div>
+      </div>
+      <div class="vm-style-grid" id="vmStyleGrid"></div>
+      <div id="vmJobShotBadges"></div>
+      <div class="vm-preview-actions">
+        <button type="button" class="btn btn-gold btn-lg" id="vmPreviewStillsBtn">🎬 关键帧审美预览</button>
+        <span class="vm-preview-status" id="vmPreviewStatus"></span>
+      </div>
+      <div id="vmPreviewFeedback"></div>
+      <div class="vm-contact-sheet" id="vmContactSheet"></div>
+    `;
+
+    if (!section.dataset || section.dataset.vmBuilt !== '1') {
+      const workspace = vmSafeEl('view-workspace');
+      const monitor = vmSafeEl('jobMonitorPanel');
+      let mounted = false;
+      if (workspace && monitor && typeof workspace.insertBefore === 'function') {
+        workspace.insertBefore(section, monitor);
+        mounted = true;
+      } else if (workspace && typeof workspace.appendChild === 'function') {
+        workspace.appendChild(section);
+        mounted = true;
+      }
+      if (!mounted && document.body && typeof document.body.appendChild === 'function') {
+        document.body.appendChild(section);
+      }
+      if (section.dataset) section.dataset.vmBuilt = '1';
+    }
+
+    const btn = vmSafeEl('vmPreviewStillsBtn');
+    if (btn && btn.dataset && btn.dataset.vmBound !== '1') {
+      btn.dataset.vmBound = '1';
+      btn.addEventListener('click', () => {
+        runVmKeyframePreview();
+      });
+    }
+    renderVmStyleGrid();
+    renderVmPreviewFeedback();
+    if (Array.isArray(state.vmPreviewItems) && state.vmPreviewItems.length) {
+      renderVmContactSheet(state.vmPreviewItems);
+    }
+    return section;
+  } catch (err) {
+    return section || null;
+  }
+}
+
+function renderVmStyleGrid() {
+  const box = vmSafeEl('vmStyleGrid');
+  if (!box) return;
+  const current = vmCurrentStyleId();
+  box.innerHTML = VM_PREMIUM_STYLES
+    .map((style) => {
+      const active = style.id === current;
+      const swatches = style.swatches
+        .map((color) => `<span class="vm-style-swatch" style="background:${esc(color)}"></span>`)
+        .join('');
+      return `
+        <button type="button" class="vm-style-card ${active ? 'active' : ''} ${style.isLight ? 'is-light-card' : ''}" data-vm-style-id="${esc(style.id)}" aria-pressed="${active ? 'true' : 'false'}">
+          <div class="vm-style-swatches">${swatches}</div>
+          <div class="vm-style-name">${esc(style.name)}</div>
+          <div class="vm-style-desc">${esc(style.desc)}</div>
+          <div class="vm-style-meta"><span>${esc(style.meta)}</span><span>${active ? '● 当前画风' : '选择 →'}</span></div>
+        </button>`;
+    })
+    .join('');
+
+  if (typeof box.querySelectorAll === 'function') {
+    const cards = box.querySelectorAll('[data-vm-style-id]') || [];
+    Array.from(cards).forEach((card) => {
+      if (!card || typeof card.addEventListener !== 'function') return;
+      card.addEventListener('click', () => {
+        const id = card.dataset ? card.dataset.vmStyleId : card.getAttribute('data-vm-style-id');
+        selectVmAestheticStyle(id);
+      });
+    });
+  }
+}
+
+/** 旧主题选择器变更时同步 4 套卡片高亮态（不反向覆盖旧选择器值）。 */
+function vmSyncFromExistingStylePicker(styleId) {
+  const canonical = vmCanonicalStyleId(styleId);
+  state.vmAestheticStyle = canonical || '';
+  renderVmStyleGrid();
+}
+
+/** 选择 4 套高审美画风之一：同步全部 visualStyle 状态与既有选择器。 */
+function selectVmAestheticStyle(styleId) {
+  const canonical = vmCanonicalStyleId(styleId);
+  if (!VM_PREMIUM_STYLES.some((s) => s.id === canonical)) return false;
+
+  state.vmAestheticStyle = canonical;
+  state.creatorVisualStyle = canonical;
+  state.extractorVisualStyle = canonical;
+  state.workspaceVisualStyle = canonical;
+
+  try {
+    renderThemePicker('creatorThemePicker', state.creatorVisualStyle, (id) => {
+      state.creatorVisualStyle = id;
+      vmSyncFromExistingStylePicker(id);
+    });
+    renderThemePicker('extractorThemePicker', state.extractorVisualStyle, (id) => {
+      state.extractorVisualStyle = id;
+      vmSyncFromExistingStylePicker(id);
+    });
+    renderThemePicker('wsThemePicker', state.workspaceVisualStyle, (id) => {
+      state.workspaceVisualStyle = id;
+      vmSyncFromExistingStylePicker(id);
+    });
+  } catch (err) {
+    /* 旧选择器节点异常不影响核心状态同步 */
+  }
+  renderVmStyleGrid();
+  return true;
+}
+
+/** 把最近一次 VibeMotion 任务的镜头原型/转场摘要同步进徽章条。 */
+function renderVmJobShotBadges(job) {
+  const host = vmSafeEl('vmJobShotBadges');
+  if (!host || !job || !job.result) return;
+  const scenes = Array.isArray(job.result.scenes) ? job.result.scenes : [];
+  if (!scenes.length) return;
+  host.innerHTML = `
+    <div class="vm-shot-badges" style="margin-top:14px">
+      <span class="vm-shot-badges-title">当前分镜构图编排：</span>
+      ${scenes
+        .slice(0, 12)
+        .map(
+          (s, idx) =>
+            `<span class="vm-badge vm-badge-archetype">${esc((s.archetype && vmArchetypeLabel(s.archetype)) || VM_ARCHETYPE_LABELS[VM_ARCHETYPE_FALLBACK_ORDER[idx % VM_ARCHETYPE_FALLBACK_ORDER.length]])}</span>`,
+        )
+        .join('')}
+    </div>`;
+}
+
+/** 自带长超时的预览请求（Remotion 出图远慢于普通 10s 接口，不走默认 10s 截断）。 */
+async function vmFetchPreviewStills(payload, timeoutMs = VM_PREVIEW_TIMEOUT_MS) {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timedOut = false;
+  const timer = controller && typeof setTimeout === 'function'
+    ? setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs)
+    : null;
+
+  try {
+    const path = '/api/vibemotion/preview-stills';
+    const url = typeof apiResolveUrl === 'function' ? apiResolveUrl(path, API_BASE) : path;
+    const init = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    };
+    if (controller) init.signal = controller.signal;
+    const res = await fetch(url, init);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const msg = data.error || data.message || `请求失败（HTTP ${res.status}）`;
+      const err = new Error(msg);
+      err.status = res.status;
+      err.code = data.code || 'PREVIEW_REQUEST_FAILED';
+      throw err;
+    }
+    return data;
+  } catch (err) {
+    if (err && err.code && String(err.code).indexOf('PREVIEW_') === 0) throw err;
+    if (timedOut || (err && err.name === 'AbortError')) {
+      throw new Error(`关键帧渲染超时（超过 ${Math.round(timeoutMs / 1000)} 秒），请减少预览帧数或稍后重试。`);
+    }
+    if (err && typeof err.message === 'string' && err.message.indexOf('请求失败') === 0) throw err;
+    throw new Error('无法连接后端预览服务，请确认 Web 服务已启动且可访问。');
+  } finally {
+    if (timer && typeof clearTimeout === 'function') clearTimeout(timer);
+  }
+}
+
+/** 「关键帧审美预览」主流程：加载态 → 请求 → Contact Sheet 或明确错误 + 重试。 */
+async function runVmKeyframePreview() {
+  if (state.vmPreviewLoading) return;
+  ensureVmAestheticStudio();
+
+  const theme = vmCurrentStyleId();
+  state.vmPreviewLoading = true;
+  state.vmPreviewError = '';
+  renderVmPreviewFeedback();
+
+  try {
+    const data = await vmFetchPreviewStills({ theme, frames: [25, 180, 360, 540, 720, 900] });
+    const items = Array.isArray(data.items) ? data.items.filter((it) => it && it.url) : [];
+    if (!items.length) {
+      throw new Error('后端未返回任何有效关键帧图片，请检查导演分镜文件是否存在。');
+    }
+    state.vmPreviewItems = items;
+    state.vmPreviewError = '';
+    const host = vmSafeEl('vmJobShotBadges');
+    if (host) {
+      host.innerHTML = `
+        <div class="vm-shot-badges" style="margin-top:14px">
+          <span class="vm-shot-badges-title">本次抽检镜头原型：</span>
+          ${items.map((it) => `<span class="vm-badge vm-badge-archetype">${esc(vmArchetypeLabel(it.archetype) || '镜头原型')}</span>`).join('')}
+        </div>`;
+    }
+    renderVmContactSheet(items);
+  } catch (err) {
+    state.vmPreviewItems = [];
+    state.vmPreviewError = (err && err.message) || '未知渲染错误';
+    const box = vmSafeEl('vmContactSheet');
+    if (box) box.innerHTML = '';
+  } finally {
+    state.vmPreviewLoading = false;
+    renderVmPreviewFeedback();
+  }
+}
+
+function vmBindAestheticStudio() {
+  try {
+    ensureVmAestheticStudio();
+    renderVmStyleGrid();
+    renderVmPreviewFeedback();
+  } catch (err) {
+    /* 首屏绑定失败不影响其余模块 */
+  }
+}
+
+piDeferUntilDeclarations(vmBindAestheticStudio);
+
 piRunDeferredBindings();
 boot();
