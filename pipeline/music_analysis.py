@@ -53,20 +53,42 @@ def decode_audio_mono(audio_path: Path, sample_rate: int = ANALYSIS_SR) -> np.nd
 
 
 def convert_to_render_bgm(audio_path: Path, output_wav: Path, sample_rate: int = 48000) -> Path:
-    """将任意音频转换为 Remotion 渲染使用的 48kHz 立体声 WAV。"""
+    """将任意音频转换为 Remotion 渲染使用的 48kHz 立体声 WAV。
+
+    源文件不存在时必须抛**可读的中文错误**：ffmpeg 在这种情况下的退出码是
+    254（``-2``，即 ENOENT）且 stderr 为空，直接 ``check=True`` 只会冒出
+    ``Command [...] returned non-zero exit status 254``，完全看不出是「BGM 源文件
+    失联」——这正是「模版/工程目录搬迁后无法出片」最典型的报错形态。
+    """
+    audio_path = Path(audio_path)
+    output_wav = Path(output_wav)
     ensure_ffmpeg()
+    if not audio_path.is_file():
+        raise FileNotFoundError(
+            f"背景音乐源文件不存在：{audio_path}"
+            "（模版/工程目录搬迁后绝对路径会悬空，请在音乐库重新上传该音频或为模版替换 BGM）"
+        )
     output_wav.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        [
-            "ffmpeg", "-y", "-v", "error",
-            "-i", str(audio_path),
-            "-ar", str(sample_rate),
-            "-ac", "2",
-            "-c:a", "pcm_s16le",
-            str(output_wav),
-        ],
-        check=True,
-    )
+    try:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-i", str(audio_path),
+                "-ar", str(sample_rate),
+                "-ac", "2",
+                "-c:a", "pcm_s16le",
+                str(output_wav),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        detail = ((exc.stderr or "") + (exc.stdout or "")).strip()[-400:]
+        raise RuntimeError(
+            f"BGM 转码失败（ffmpeg 返回码 {exc.returncode}）：{audio_path}"
+            + (f"；ffmpeg 输出：{detail}" if detail else "")
+        ) from exc
     return output_wav
 
 
