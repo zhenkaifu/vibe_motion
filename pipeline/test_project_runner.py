@@ -496,6 +496,38 @@ class TestVoiceFailures(ProjectRunnerTestCase):
         # 没有偷偷回退成 edge_tts：不应产出任何旁白文件
         self.assertFalse((self.workdir / "public" / "project_voiceover.wav").exists())
 
+    def test_cloned_voice_id_flows_from_profile_into_synthesis(self) -> None:
+        """端到端：从 IP 档案生成的 plan，克隆声纹必须真的传到 Provider.synthesize。
+
+        曾经的断链：project_director._ip_payload 不带 voice_id，plan 里因此没有
+        任何 voiceId，克隆型 Provider 合成时会抛「缺少可用的 voice_id」，克隆白做。
+        """
+        from pipeline import project_director as pd
+
+        brief = {"name": "Demo", "tagline": "让项目自己会说话",
+                 "tech_stack": ["Python"], "root": "/tmp/demo"}
+        profile = {"display_name": "张三", "handle": "@zs", "accent_color": "#5E6AD2",
+                   "voice_id": "vc_cloned_001", "voice_provider": "fish_audio"}
+        plan = pd.build_launch_plan(brief, profile, {"voice_provider": "fake"})
+        # plan 必须带 voiceId（后续渲染读得到）
+        self.assertEqual(plan["ipProfile"]["voiceId"], "vc_cloned_001")
+
+        provider = FakeProvider()
+        workdir = Path(tempfile.mkdtemp(prefix="voice-id-flow-"))
+        pr.run_project_render(
+            "job-voice-id",
+            plan,
+            workdir,
+            options={"skipRender": True, "bgm": False},
+            provider_override=provider,
+        )
+        self.assertTrue(provider.calls, "Provider 未被调用，配音根本没跑")
+        voice_ids = {call[1] for call in provider.calls}
+        self.assertEqual(
+            voice_ids, {"vc_cloned_001"},
+            "克隆声纹没有传到 Provider.synthesize —— 等于用空 voice_id 合成",
+        )
+
     def test_missing_provider_name_raises_explicit_error(self) -> None:
         plan = _plan()
         plan["audio"]["voiceProvider"] = ""

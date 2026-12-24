@@ -328,6 +328,57 @@ class ProfileValidationTests(IPProfileTestBase):
         self.assertIsNone(self._create(voice_id=None).voice_id)
         self.assertEqual(self._create(voice_id="voice_123").voice_id, "voice_123")
 
+    # ---------------- voice_provider（克隆成功的服务商）----------------
+    def test_voice_provider_nullable_and_whitelisted(self) -> None:
+        """voice_provider 可为 None，也可写白名单内 Provider。"""
+        self.assertIsNone(self._create(voice_provider=None).voice_provider)
+        for provider in ("fish_audio", "minimax", "elevenlabs", "local"):
+            with self.subTest(provider=provider):
+                profile = self._create(voice_id="vc_1", voice_provider=provider)
+                self.assertEqual(profile.voice_provider, provider)
+
+    def test_voice_provider_rejects_edge_tts(self) -> None:
+        """edge_tts 是系统音色回退，无法克隆 —— 绝不能记为已克隆的服务商。"""
+        with self.assertRaises(ProfileValidationError) as ctx:
+            self._create(voice_id="vc_1", voice_provider="edge_tts")
+        fields = ctx.exception.fields
+        self.assertIn("voice_provider", fields)
+        self.assertIn("edge_tts", fields["voice_provider"])
+        self.assertIn("不能克隆", fields["voice_provider"])
+
+    def test_voice_provider_rejects_unknown_and_blank(self) -> None:
+        """未知 Provider 与纯空白一律拒绝（纯空白不得被当成「已设置」）。"""
+        for bad in ("bogus", "   ", "fish"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ProfileValidationError) as ctx:
+                    self._create(voice_provider=bad)
+                self.assertIn("voice_provider", ctx.exception.fields)
+
+    def test_voice_provider_empty_string_clears_to_null(self) -> None:
+        """空串按「清空」处理（与 voice_id 同款语义），不视为非法值。"""
+        self.assertIsNone(self._create(voice_provider="").voice_provider)
+
+    def test_voice_provider_persists_and_roundtrips(self) -> None:
+        """voice_provider 必须落盘并在 to_dict/from_dict 往返后保留。"""
+        profile = self._create(voice_id="vc_abc", voice_provider="fish_audio")
+        self.assertEqual(profile.to_dict()["voice_provider"], "fish_audio")
+        loaded = get_profile(profile.id, root=self.root)
+        self.assertEqual(loaded.voice_provider, "fish_audio")
+        self.assertEqual(
+            IPProfile.from_dict(profile.to_dict()).voice_provider, "fish_audio"
+        )
+
+    def test_voice_provider_updatable_via_update_profile(self) -> None:
+        """update_profile 必须接受 voice_provider（否则克隆成功后写不回去）。"""
+        profile = self._create()
+        updated = update_profile(
+            profile.id,
+            {"voice_id": "vc_xyz", "voice_provider": "elevenlabs"},
+            root=self.root,
+        )
+        self.assertEqual(updated.voice_id, "vc_xyz")
+        self.assertEqual(updated.voice_provider, "elevenlabs")
+
     def test_too_long_name_rejected(self) -> None:
         with self.assertRaises(ProfileValidationError) as ctx:
             create_profile(_valid_payload(display_name="名" * 200), root=self.root)

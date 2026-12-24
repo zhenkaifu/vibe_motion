@@ -732,6 +732,50 @@ class VoiceCloneApiTest(ServerHarness):
         persisted = json.loads((self.profiles_root / f"{profile_id}.json").read_text("utf-8"))
         self.assertEqual(persisted["voice_id"], "vc_abc123")
 
+    async def test_clone_voice_success_records_voice_provider(self) -> None:
+        """克隆成功必须同时写回 voice_provider（前端提交门禁靠它判断「已克隆」）。
+
+        只写 voice_id 时前端永远认定「未克隆」，Project IP 的 /plan 与 /render
+        会被提交门禁全部拦死 —— 这正是曾经的断链点。
+        """
+        profile = await self._create_profile(display_name="李四")
+        profile_id = profile["id"]
+
+        resp = await self._clone(profile_id, provider="fish_audio")
+        self.assertEqual(resp.status, 202)
+        job = await self._wait_job((await resp.json())["job_id"])
+        self.assertEqual(job["status"], "completed", job)
+
+        resp = await self.client.get("/api/ip-profiles")
+        profiles = (await resp.json())["profiles"]
+        self.assertEqual(profiles[0]["voice_id"], "vc_abc123")
+        self.assertEqual(
+            profiles[0]["voice_provider"], "fish_audio",
+            "克隆成功必须把 provider 记进档案，否则前端会认定「未克隆」并拦死提交",
+        )
+        persisted = json.loads((self.profiles_root / f"{profile_id}.json").read_text("utf-8"))
+        self.assertEqual(persisted["voice_provider"], "fish_audio")
+
+    async def test_clone_voice_failure_never_writes_provider_or_voice_id(self) -> None:
+        """克隆失败时 voice_id 与 voice_provider 都不许被写回（绝不伪造已克隆）。"""
+        profile = await self._create_profile(display_name="王五")
+        profile_id = profile["id"]
+        self.fake.clone_error = web_server.VoiceCloneError(
+            "上游鉴权失败：请检查 API Key", code=web_server.AUTH_FAILED
+        )
+
+        resp = await self._clone(profile_id, provider="fish_audio")
+        self.assertEqual(resp.status, 202)
+        job = await self._wait_job((await resp.json())["job_id"])
+        self.assertEqual(job["status"], "failed", job)
+
+        resp = await self.client.get("/api/ip-profiles")
+        profiles = (await resp.json())["profiles"]
+        self.assertIsNone(profiles[0]["voice_id"], "克隆失败不得写回 voice_id")
+        self.assertIsNone(
+            profiles[0]["voice_provider"], "克隆失败不得写回 voice_provider"
+        )
+
     async def test_clone_voice_accepts_mp3_and_m4a(self) -> None:
         profile_id = (await self._create_profile())["id"]
         for filename, kind in (("a.mp3", "mp3"), ("b.m4a", "m4a")):
@@ -1464,6 +1508,38 @@ class ProjectPlanTest(ProjectHarness):
         self.assertEqual(ui["payload"]["asset"], f"/api/projects/assets/{asset_id}")
         self.assertEqual(plan["metadata"]["aspectRatio"], "9:16")
         self.assertEqual(plan["metadata"]["durationSeconds"], 30)
+
+    async def test_plan_carries_cloned_voice_id_from_profile(self) -> None:
+        """档案克隆过声纹时，/api/projects/plan 的 plan 必须带上 voiceId。
+
+        否则 /api/projects/render 之后配音阶段读不到 voice_id，克隆型 Provider
+        会抛「缺少可用的 voice_id」，克隆等于白做（这也是曾经的断链点之一）。
+        """
+        brief = await self._analyze()
+        profile = await self._create_profile(
+            display_name="李四", voice_id="vc_from_clone", voice_provider="fish_audio"
+        )
+        resp = await self.client.post(
+            "/api/projects/plan",
+            json={
+                "brief": brief,
+                "asset_ids": [],
+                "ip_profile_id": profile["id"],
+                "options": {"aspect_ratio": "9:16", "duration": 30, "voice_provider": "fish_audio"},
+            },
+        )
+        body = await resp.json()
+        self.assertEqual(resp.status, 200, body)
+        plan = body["plan"]
+        self.assertEqual(plan["ipProfile"]["voiceId"], "vc_from_clone")
+        self.assertEqual(plan["audio"]["voiceId"], "vc_from_clone")
+        self.assertEqual(plan["ipProfile"]["voiceProvider"], "fish_audio")
+
+    async def test_plan_without_clone_keeps_voice_id_null(self) -> None:
+        """没克隆过声纹的档案，plan 的两处 voiceId 必须为 null（绝不伪造）。"""
+        plan = await self._plan()
+        self.assertIsNone(plan["ipProfile"]["voiceId"])
+        self.assertIsNone(plan["audio"]["voiceId"])
 
     async def test_plan_skips_video_assets_for_ui_showcase(self) -> None:
         uploaded = await self._upload_assets([("demo.mp4", MP4_MAGIC + b"\x00" * 32)])

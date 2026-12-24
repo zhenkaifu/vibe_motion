@@ -147,6 +147,37 @@ class BuildLaunchPlanRulePathTest(unittest.TestCase):
         plan = pd.build_launch_plan(BRIEF, IP_PROFILE, {"voice_provider": "fish_audio"})
         self.assertEqual(plan["audio"]["voiceProvider"], "fish_audio")
 
+    # ---------------- 克隆声纹必须传进 plan（否则配音阶段必炸）----------------
+    def test_cloned_voice_id_reaches_plan_for_runner(self) -> None:
+        """克隆成功的 voice_id 必须出现在 ipProfile.voiceId 与 audio.voiceId。
+
+        `project_runner._voice_id` 依次读 audio.voiceId → audio.voice_id →
+        ipProfile.voiceId。此前 plan 一个都不带，克隆型 Provider 合成时直接抛
+        「缺少可用的 voice_id」，克隆等于白做。
+        """
+        profile = dict(IP_PROFILE, voice_id="vc_fish_001", voice_provider="fish_audio")
+        plan = pd.build_launch_plan(BRIEF, profile, {"voice_provider": "fish_audio"})
+        self.assertEqual(plan["ipProfile"]["voiceId"], "vc_fish_001")
+        self.assertEqual(plan["audio"]["voiceId"], "vc_fish_001")
+        self.assertEqual(plan["ipProfile"]["voiceProvider"], "fish_audio")
+
+    def test_voice_id_round_trips_through_runner_helper(self) -> None:
+        """plan 里的 voiceId 必须能被 runner 的 _voice_id 取到（端到端契约）。"""
+        from pipeline.project_runner import _voice_id
+
+        profile = dict(IP_PROFILE, voice_id="vc_fish_001")
+        plan = pd.build_launch_plan(BRIEF, profile, {"voice_provider": "fish_audio"})
+        # 走一遍 JSON 往返：plan 要被写进 project_plan.json 再被 runner 读取。
+        round_tripped = json.loads(json.dumps(plan))
+        self.assertEqual(_voice_id(round_tripped), "vc_fish_001")
+
+    def test_missing_voice_id_stays_null_not_fabricated(self) -> None:
+        """档案没克隆过声纹时，plan 的两处 voiceId 必须是 null（绝不伪造）。"""
+        plan = pd.build_launch_plan(BRIEF, dict(IP_PROFILE, voice_id=None), {})
+        self.assertIsNone(plan["ipProfile"]["voiceId"])
+        self.assertIsNone(plan["audio"]["voiceId"])
+        self.assertIsNone(plan["ipProfile"]["voiceProvider"])
+
     def test_hook_narration_starts_with_pain_point_question(self) -> None:
         plan = pd.build_launch_plan(BRIEF, IP_PROFILE, {})
         hook = plan["scenes"][0]

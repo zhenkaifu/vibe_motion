@@ -1539,5 +1539,309 @@ class ProjectIpStudioModeSwitchBehaviourTest(unittest.TestCase):
                          msg="pi-steps 容器必须存在（缺失时幂等懒建）")
 
 
+
+# ── T13d2a：IP 档案声纹克隆与试听接线（app.js）────────────────────────────────
+#
+# 背景：T13d（前端 IP 档案弹窗：CRUD、头像上传、克隆声纹与试听）在流水线里被
+# 熔断停机后只拆出了 T13d1a / T13d1b / T13d2b，"克隆声纹与试听"（T13d2a）从未
+# 交付。后端 POST /api/ip-profiles/{id}/clone-voice 与 /preview-voice 早在 T10b
+# 就已落地，于是前端 #ip-profile-clone-voice / #ip-profile-preview-voice 成了
+# 死按钮：声纹克隆不出来 → T13d2b 的提交门禁判「没有克隆成功的声纹」→
+# /api/projects/plan 与 /api/projects/render 被全部拦死，整条 Project IP 链路
+# 出不了片，且克隆出来的声纹 id 在渲染阶段也丢（plan 不带 voiceId）。
+#
+# 本组测试用最小 DOM stub 真实执行整份 app.js，断言接线已就位。
+
+_VOICE_WIRING_PROBE_JS = r"""
+const fs = require('fs');
+const vm = require('vm');
+const code = fs.readFileSync(process.env.APP_JS_PATH, 'utf8');
+
+function makeEl(tag) {
+  const el = {
+    tagName: (tag || 'div').toUpperCase(),
+    id: '',
+    className: '',
+    textContent: '',
+    innerHTML: '',
+    value: '',
+    hidden: false,
+    disabled: false,
+    checked: false,
+    type: '',
+    style: {},
+    dataset: {},
+    files: null,
+    parentElement: null,
+    children: [],
+    isConnected: true,
+    classList: {
+      add(t) { const s = new Set(String(this._owner.className || '').split(/\s+/).filter(Boolean)); s.add(t); this._owner.className = [...s].join(' '); },
+      remove(t) { const s = String(this._owner.className || '').split(/\s+/).filter((c) => c && c !== t); this._owner.className = s.join(' '); },
+      toggle(t, on) { if (on) this.add(t); else this.remove(t); },
+      contains(t) { return String(this._owner.className || '').split(/\s+/).includes(t); },
+    },
+    setAttribute() {},
+    getAttribute() { return null; },
+    removeAttribute() {},
+    appendChild(c) { this.children.push(c); if (c) c.parentElement = this; return c; },
+    removeChild(c) { this.children = this.children.filter((x) => x !== c); return c; },
+    remove() {},
+    insertBefore(c) { this.children.unshift(c); if (c) c.parentElement = this; return c; },
+    insertAdjacentElement() {},
+    closest() { return null; },
+    addEventListener(ev, fn) { (this._listeners = this._listeners || {})[ev] = (this._listeners[ev] || []).concat(fn); },
+    removeEventListener() {},
+    dispatchEvent() { return true; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    focus() {},
+    click() {},
+    contains() { return false; },
+    play() { return Promise.resolve(); },
+    get firstChild() { return this.children[0] || null; },
+    get childElementCount() { return this.children.length; },
+    getBoundingClientRect() { return { top: 0, left: 0, width: 0, height: 0 }; },
+    scrollIntoView() {},
+  };
+  el.classList._owner = el;
+  return el;
+}
+
+const els = new Map();
+const documentStub = {
+  readyState: 'complete',
+  head: makeEl('head'),
+  body: makeEl('body'),
+  documentElement: makeEl('html'),
+  getElementById(id) {
+    if (!id) return null;
+    if (!els.has(id)) {
+      const el = makeEl('div');
+      el.id = id;
+      els.set(id, el);
+    }
+    return els.get(id);
+  },
+  createElement: makeEl,
+  createTextNode: (t) => ({ nodeValue: t }),
+  querySelector(sel) {
+    const m = /^#([A-Za-z0-9_\-]+)$/.exec(String(sel));
+    return m ? documentStub.getElementById(m[1]) : null;
+  },
+  querySelectorAll() { return []; },
+  addEventListener() {},
+  removeEventListener() {},
+};
+documentStub.documentElement.appendChild(documentStub.body);
+
+const out = { errors: [], rejections: [], result: null, requests: [] };
+
+const sandbox = {
+  console,
+  document: documentStub,
+  navigator: { userAgent: 'node', clipboard: { writeText: async () => {} } },
+  location: { href: 'http://127.0.0.1:8888/', origin: 'http://127.0.0.1:8888', search: '', pathname: '/', hash: '' },
+  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  fetch: (url, init) => {
+    out.requests.push({ url: String(url), method: (init && init.method) || 'GET' });
+    return Promise.resolve({
+      ok: true, status: 200,
+      json: async () => ({ ok: true, job_id: 'job-voice-1', job: { id: 'job-voice-1' }, profiles: [] }),
+      text: async () => '{}',
+    });
+  },
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+  setInterval: () => 0,
+  clearInterval: () => {},
+  requestAnimationFrame: () => 0,
+  cancelAnimationFrame: () => {},
+  addEventListener() {},
+  removeEventListener() {},
+  matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  URL: { createObjectURL: () => 'blob:x', revokeObjectURL() {} },
+  alert() {},
+  confirm: () => true,
+  prompt: () => '',
+  Headers: class {},
+  FormData: class { constructor() { this._parts = []; } append(k, v) { this._parts.push([k, v]); } },
+  Event: class {},
+  CustomEvent: class {},
+  ErrorEvent: class {},
+};
+sandbox.window = sandbox;
+sandbox.self = sandbox;
+sandbox.globalThis = sandbox;
+vm.createContext(sandbox);
+
+process.on('unhandledRejection', (err) => {
+  out.rejections.push(String((err && err.message) || err));
+});
+
+try {
+  vm.runInContext(code, sandbox, { filename: 'app.js' });
+} catch (err) {
+  out.errors.push('top:' + String((err && err.message) || err));
+}
+
+// app.js 的 const/let 是词法绑定，不会挂到 sandbox 全局上；
+// 用 runInContext 在同一次求值的语境里读取它们。
+function readInContext(expr) {
+  return vm.runInContext(expr, sandbox);
+}
+
+out.result = {
+  // 接线是否存在
+  hasCloneFn: readInContext("typeof ipVoiceClone === 'function'"),
+  hasPreviewFn: readInContext("typeof ipVoicePreview === 'function'"),
+  hasBindFn: readInContext("typeof bindIpProfileVoice === 'function'"),
+  hasManageBindFn: readInContext("typeof bindProjectIpManageButton === 'function'"),
+  // 端点已接上吗
+  srcHasCloneEndpoint: code.indexOf('/clone-voice') !== -1,
+  srcHasPreviewEndpoint: code.indexOf('/preview-voice') !== -1,
+  // 提交门禁：克隆成功（voice_id + voice_provider 齐全）必须放行
+  gateWithClonedProfile: readInContext(`(function () {
+    piState.profiles = [{ id: 'ip-a', display_name: 'A', handle: '@a',
+      voice_id: 'vc_1', voice_provider: 'fish_audio', accent_color: '#4ECDC4' }];
+    const sel = document.getElementById('pi-profile-select');
+    sel.value = 'ip-a';
+    return JSON.stringify(piEdgeTtsCheckSubmittable());
+  })()`),
+  resolvedProviderWhenCloned: readInContext(`(function () {
+    piState.profiles = [{ id: 'ip-b', display_name: 'B', handle: '@b',
+      voice_id: 'vc_2', voice_provider: 'minimax', accent_color: '#4ECDC4' }];
+    const sel = document.getElementById('pi-profile-select');
+    sel.value = 'ip-b';
+    return String(piEdgeTtsResolveProvider());
+  })()`),
+  // 没克隆过：必须阻断，且不得把 edge_tts 当默认
+  gateWithoutClone: readInContext(`(function () {
+    piState.profiles = [{ id: 'ip-c', display_name: 'C', handle: '@c', accent_color: '#4ECDC4' }];
+    const sel = document.getElementById('pi-profile-select');
+    sel.value = 'ip-c';
+    return JSON.stringify(piEdgeTtsCheckSubmittable());
+  })()`),
+  // 干声预校验：拒绝非音频扩展名 / 超限 / 空文件
+  validateRejectsBadExt: readInContext("ipVoiceValidateSample({ name: 'a.txt', size: 100 })"),
+  validateRejectsOversize: readInContext("ipVoiceValidateSample({ name: 'a.wav', size: 30 * 1024 * 1024 })"),
+  validateRejectsEmpty: readInContext("ipVoiceValidateSample({ name: 'a.wav', size: 0 })"),
+  validateAcceptsGood: readInContext("ipVoiceValidateSample({ name: 'a.wav', size: 1024 })"),
+  // Provider 白名单不得含 edge_tts（系统音色不能克隆）
+  providersWhitelist: readInContext('JSON.stringify(IP_VOICE_CLONE_PROVIDERS)'),
+};
+out.requestsCount = out.requests.length;
+console.log(JSON.stringify(out));
+"""
+
+
+class ProjectIpVoiceCloneWiringTest(unittest.TestCase):
+    """T13d2a：声纹克隆与试听必须真的接上（否则整条 Project IP 链路出不了片）。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.node = _node_path()
+        if not cls.node:
+            raise unittest.SkipTest("未找到 node，跳过声纹接线回归（需 Node 24）")
+        cls.text = APP_JS.read_text(encoding="utf-8")
+        proc = subprocess.run(
+            [cls.node, "-e", _VOICE_WIRING_PROBE_JS],
+            cwd=str(ROOT),
+            env=dict(os.environ, APP_JS_PATH=str(APP_JS)),
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(
+                "node 执行 app.js 声纹接线探针失败：\n"
+                + (proc.stderr or "")[-4000:]
+                + (proc.stdout or "")[-2000:]
+            )
+        cls.out = json.loads((proc.stdout or "{}").strip().splitlines()[-1])
+        cls.result = cls.out.get("result") or {}
+
+    def test_no_errors_or_unhandled_rejections(self) -> None:
+        self.assertEqual(self.out.get("errors"), [], msg="声纹接线不得引入顶层错误")
+        self.assertEqual(self.out.get("rejections"), [], msg="声纹接线不得产生未处理拒绝")
+
+    def test_clone_and_preview_entry_points_exist(self) -> None:
+        self.assertTrue(self.result.get("hasCloneFn"), msg="缺少 ipVoiceClone：克隆按钮仍是死按钮")
+        self.assertTrue(self.result.get("hasPreviewFn"), msg="缺少 ipVoicePreview：试听按钮仍是死按钮")
+        self.assertTrue(self.result.get("hasBindFn"), msg="缺少 bindIpProfileVoice：交互未绑定")
+        self.assertTrue(
+            self.result.get("hasManageBindFn"),
+            msg="缺少 bindProjectIpManageButton：#pi-profile-manage 仍是死按钮",
+        )
+
+    def test_endpoints_are_wired(self) -> None:
+        self.assertTrue(
+            self.result.get("srcHasCloneEndpoint"),
+            msg="app.js 未调用 /clone-voice（前端从未接上后端克隆接口）",
+        )
+        self.assertTrue(
+            self.result.get("srcHasPreviewEndpoint"),
+            msg="app.js 未调用 /preview-voice（试听从未接上后端接口）",
+        )
+
+    def test_gate_allows_submit_when_clone_succeeded(self) -> None:
+        """克隆成功（voice_id + voice_provider 齐全）后必须放行提交。"""
+        gate = json.loads(self.result.get("gateWithClonedProfile") or "{}")
+        self.assertTrue(
+            gate.get("ok"),
+            msg="已克隆成功却仍被提交门禁拦住 —— Project IP 永远出不了片：" + str(gate),
+        )
+        self.assertEqual(
+            self.result.get("resolvedProviderWhenCloned"), "minimax",
+            msg="提交应使用档案实际克隆成功的 provider，而不是 edge_tts",
+        )
+
+    def test_gate_blocks_without_clone_and_never_defaults_to_edge_tts(self) -> None:
+        gate = json.loads(self.result.get("gateWithoutClone") or "{}")
+        self.assertFalse(gate.get("ok"), msg="未克隆声纹时不应放行（避免静默回退系统音色）")
+        self.assertTrue(gate.get("reason"), msg="阻断时必须给出可执行的中文提示")
+        self.assertIn("克隆", gate.get("reason", ""))
+
+    def test_sample_prevalidation_matches_server_rules(self) -> None:
+        self.assertTrue(self.result.get("validateRejectsBadExt"))
+        self.assertIn("WAV", self.result.get("validateRejectsBadExt") or "")
+        self.assertIn("20MB", self.result.get("validateRejectsOversize") or "")
+        self.assertIn("0 字节", self.result.get("validateRejectsEmpty") or "")
+        self.assertIsNone(self.result.get("validateAcceptsGood"),
+                          msg="合规干声必须通过前端预校验")
+
+    def test_clone_provider_whitelist_excludes_edge_tts(self) -> None:
+        """edge_tts 是系统音色回退、无法克隆，不能出现在克隆 Provider 白名单里。"""
+        whitelist = json.loads(self.result.get("providersWhitelist") or "[]")
+        self.assertNotIn("edge_tts", whitelist, msg="克隆白名单不得含 edge_tts")
+        self.assertEqual(
+            sorted(whitelist), ["elevenlabs", "fish_audio", "minimax"],
+            msg="克隆 Provider 白名单应与服务端 VOICE_CLONE_PROVIDERS 对齐（去掉 edge_tts）",
+        )
+
+    # ── 静态结构断言：不依赖 Node 也能跑 ───────────────────────────────
+    def test_sources_call_clone_and_preview_endpoints(self) -> None:
+        for marker in (
+            "/clone-voice", "/preview-voice",
+            "ip-profile-clone-status", "ip-profile-voice-state",
+            "ip-profile-preview-audio", "ip-profile-voice-sample-input",
+            "ip-profile-voice-provider", "ip-profile-preview-text",
+        ):
+            self.assertIn(marker, self.text, f"app.js 缺少声纹接线标记：{marker}")
+
+    def test_failure_path_never_fabricates_voice_id(self) -> None:
+        """克隆失败分支不得写回 voice_id（读取失败不能被当成克隆成功）。"""
+        body = self.text
+        self.assertIn("ipVoiceHandleCloneFailure", body)
+        self.assertIn("绝不写回任何 voice_id", body)
+
+    def test_preview_text_limit_matches_server(self) -> None:
+        self.assertIn("IP_VOICE_PREVIEW_MAX_CHARS = 500", self.text,
+                      msg="试听文本上限需与服务端 PREVIEW_TEXT_MAX_CHARS 对齐")
+        self.assertIn("IP_VOICE_SAMPLE_MAX_BYTES = 20 * 1024 * 1024", self.text,
+                      msg="干声上限需与服务端 VOICE_SAMPLE_MAX_BYTES 对齐")
+
+
 if __name__ == "__main__":  # pragma: no cover
     sys.exit(unittest.main())
