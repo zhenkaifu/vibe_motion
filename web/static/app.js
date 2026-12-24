@@ -5091,6 +5091,17 @@ function piEdgeTtsProfileProvider(profile) {
   return explicit ? explicit.toLowerCase() : '';
 }
 
+/**
+ * 取档案里「是否真的克隆成功过声纹」的证据：``voice_id`` 非空。
+ * 用于区分「压根没克隆」与「克隆过但 provider 未记录」两种提示语气。
+ * @param {object|null} profile
+ * @returns {boolean}
+ */
+function piEdgeTtsProfileHasVoiceId(profile) {
+  if (!profile || typeof profile !== 'object') return false;
+  return Boolean(piText(profile.voice_id).trim() || piText(profile.voiceId).trim());
+}
+
 /** 复选框是否被用户显式勾选。 */
 function piEdgeTtsExplicitlyChecked() {
   const box = document.getElementById(PI_EDGE_TTS_TOGGLE_ID);
@@ -5115,9 +5126,15 @@ function piEdgeTtsHintText() {
   if (piEdgeTtsExplicitlyChecked()) {
     return '⚠ 已勾选：本次提交会临时改用 Edge-TTS 系统音色（不会使用你的克隆声纹），仅用于试跑；克隆恢复后请取消勾选。';
   }
-  const real = piEdgeTtsProfileProvider(piEdgeTtsSelectedProfile());
+  const profile = piEdgeTtsSelectedProfile();
+  const real = piEdgeTtsProfileProvider(profile);
   if (real && real !== PI_EDGE_TTS_PROVIDER) {
     return `当前使用档案实际克隆成功的声纹（${real}）；克隆失败时可临时勾选上面的复选框用 Edge-TTS 试跑。`;
+  }
+  if (piEdgeTtsProfileHasVoiceId(profile)) {
+    // 有 voice_id 但没有 provider 记录：不能凭空猜 Provider（更不能猜成 edge_tts），
+    // 明确要求重新克隆一次让服务端记录 provider。
+    return '当前档案已有声纹 id，但服务端未记录它是哪个服务商克隆的：请到「IP 档案管理」里重新点击一次「克隆声纹」补全记录（不会重新计费克隆），或勾选上面的复选框临时用 Edge-TTS 试跑。';
   }
   return '当前档案还没有克隆成功的声纹：请先在 IP 档案里克隆声纹，或勾选上面的复选框临时用 Edge-TTS 试跑。';
 }
@@ -5335,13 +5352,23 @@ piDeferUntilDeclarations(bindProjectIpEdgeTtsFallback);
  * @returns {{ok: boolean, reason: string, real: string}}
  */
 function piEdgeTtsCheckSubmittable() {
-  const real = piEdgeTtsProfileProvider(piEdgeTtsSelectedProfile());
+  const profile = piEdgeTtsSelectedProfile();
+  const real = piEdgeTtsProfileProvider(profile);
   const resolved = piEdgeTtsResolveProvider();
   if (resolved) return { ok: true, reason: '', real };
-  const reason = real && real !== PI_EDGE_TTS_PROVIDER
-    ? ''
-    : '当前 IP 档案还没有克隆成功的声纹：请先在「IP 档案管理」里克隆声纹；'
+  let reason = '';
+  if (real && real !== PI_EDGE_TTS_PROVIDER) {
+    reason = '';
+  } else if (piEdgeTtsProfileHasVoiceId(profile)) {
+    // 有 voice_id 却拿不到 provider：绝不猜，也不静默删字段（后端会兜底成
+    // edge_tts）。要求用户重跑一次克隆把 provider 记录补上。
+    reason = '当前 IP 档案已克隆声纹，但服务端未记录它的服务商（provider）：'
+      + '请到「IP 档案管理」里重新点击一次「克隆声纹」补全记录后再提交；'
+      + '若只想先试跑，请勾选步骤 3 的「克隆失败？临时用 Edge-TTS 试跑」。';
+  } else {
+    reason = '当前 IP 档案还没有克隆成功的声纹：请先在「IP 档案管理」里克隆声纹；'
       + '若只想先试跑，请勾选步骤 3 的「克隆失败？临时用 Edge-TTS 试跑」再提交。';
+  }
   return { ok: false, reason, real };
 }
 
@@ -5800,6 +5827,535 @@ function vkWrapModalOpen() {
 }
 
 piDeferUntilDeclarations(vkWrapModalOpen);
+
+// ── IP 档案声纹克隆与试听（T13d2a）───────────────────────────────────────────
+//
+// 背景：后端 POST /api/ip-profiles/{id}/clone-voice 与 /preview-voice 早在
+// T10b 就已交付（异步 job + 轮询），但前端一直没有任何接线 —— 弹窗里的
+// #ip-profile-clone-voice / #ip-profile-preview-voice 是死按钮，声纹永远克隆
+// 不出来。而 T13d2b 的提交门禁要求「档案有实际克隆成功的 provider」，于是
+// 整条 Project IP 链路在提交阶段被拦死（永远提示「还没有克隆成功的声纹」）。
+// 本段就是补上这唯一缺失的一环：干声上传 → 克隆 job 轮询 → 写回声纹 → 试听。
+//
+// 硬约束（与后端契约严格对齐，绝不静默降级）：
+// * 克隆失败时按 error.code 展示后端给的中文修复指引，**绝不写回任何 voice_id**，
+//   也不把 provider 记成「已克隆成功」；
+// * 干声与试听文本在前端做预校验（格式 / 大小 / 字数），但最终以服务端校验为准；
+// * 试听走 POST /preview-voice 返回的 audio_url 播放，失败同样原样暴露；
+// * Provider 白名单与服务端 VOICE_CLONE_PROVIDERS 对齐，且不含 edge_tts
+//   （系统音色不能克隆，绝不允许假装克隆成功）。
+
+/** 干声允许的扩展名（与服务端 VOICE_SAMPLE_EXTENSIONS 对齐）。 */
+const IP_VOICE_SAMPLE_EXTENSIONS = ['.wav', '.mp3', '.m4a'];
+/** 干声大小上限：20MB（与服务端 VOICE_SAMPLE_MAX_BYTES 对齐）。 */
+const IP_VOICE_SAMPLE_MAX_BYTES = 20 * 1024 * 1024;
+/** 试听文本字数上限（与服务端 PREVIEW_TEXT_MAX_CHARS 对齐）。 */
+const IP_VOICE_PREVIEW_MAX_CHARS = 500;
+/** 可克隆的 Provider 白名单（与服务端 VOICE_CLONE_PROVIDERS 对齐，不含 edge_tts）。 */
+const IP_VOICE_CLONE_PROVIDERS = ['fish_audio', 'minimax', 'elevenlabs'];
+/** 试听默认台词（用户没填时用它，避免空文本被服务端 422 打回）。 */
+const IP_VOICE_PREVIEW_DEFAULT_TEXT = '这个项目，我先替你们用过一遍了。';
+/** 声纹任务轮询间隔（与项目渲染轮询同款风格）。 */
+const IP_VOICE_POLL_MS = 1600;
+
+/** 声纹相关的 DOM 节点 id（index.html 已预置，缺失时全部安全降级）。 */
+const IP_VOICE_NODE_IDS = {
+  sampleInput: 'ip-profile-voice-sample-input',
+  providerSelect: 'ip-profile-voice-provider',
+  cloneBtn: 'ip-profile-clone-voice',
+  cloneStatus: 'ip-profile-clone-status',
+  voiceError: 'ip-profile-voice-error',
+  voiceState: 'ip-profile-voice-state',
+  previewBtn: 'ip-profile-preview-voice',
+  previewText: 'ip-profile-preview-text',
+  previewAudio: 'ip-profile-preview-audio',
+};
+
+/** 声纹状态：克隆/试听各自的在途标记与轮询定时器（互不干扰）。 */
+const ipVoiceState = {
+  cloning: false,
+  previewing: false,
+  cloneTimer: null,
+  previewTimer: null,
+};
+
+/** 安全取节点（复用 piSafeNode：缺失时返回 null，绝不抛错）。 */
+function ipVoiceNode(key) {
+  if (typeof piSafeNode === 'function') return piSafeNode(IP_VOICE_NODE_IDS[key]);
+  return document.getElementById(IP_VOICE_NODE_IDS[key]);
+}
+
+/** 把声纹错误显示到 #ip-profile-voice-error（同时清空状态行，避免两处互相矛盾）。 */
+function ipVoiceSetError(message) {
+  const box = ipVoiceNode('voiceError');
+  if (box) box.textContent = piText(message);
+}
+
+/** 把克隆进度/结果写到 #ip-profile-clone-status（tone: '' | 'success' | 'error'）。 */
+function ipVoiceSetStatus(message, tone = '') {
+  const box = ipVoiceNode('cloneStatus');
+  if (!box) return;
+  box.textContent = piText(message);
+  box.classList.remove('is-success', 'is-error', 'success', 'error');
+  if (tone === 'success') box.classList.add('is-success');
+  if (tone === 'error') box.classList.add('is-error');
+}
+
+/**
+ * 刷新「当前声纹」状态行 + 试听按钮可用性。
+ * @param {object|null} profile 当前档案（null 表示未保存的新建档案）
+ */
+function ipVoiceSyncState(profile) {
+  const stateBox = ipVoiceNode('voiceState');
+  const previewBtn = ipVoiceNode('previewBtn');
+  const voiceId = piText(profile && profile.voice_id).trim();
+  const provider = piText(profile && profile.voice_provider).trim();
+  if (stateBox) {
+    if (voiceId) {
+      stateBox.textContent = provider
+        ? `已克隆声纹：${provider}（voice_id=${voiceId}）`
+        : `已克隆声纹（voice_id=${voiceId}，Provider 未记录）`;
+    } else {
+      stateBox.textContent = '尚未克隆声纹';
+    }
+  }
+  if (previewBtn) {
+    // 没有声纹且没有记录 provider 时，试听无从下手：按钮置灰并给出可执行提示。
+    const usable = Boolean(voiceId) || Boolean(provider);
+    previewBtn.disabled = !usable || ipVoiceState.previewing;
+    previewBtn.title = usable ? '' : '请先上传干声并克隆声纹后再试听';
+  }
+}
+
+/** 干声文件前端预校验（与服务端规则对齐；返回中文问题描述或 null）。 */
+function ipVoiceValidateSample(file) {
+  if (!file) return '请先选择干声文件（WAV / MP3 / M4A，≤20MB）';
+  const name = piText(file.name).trim();
+  if (!name) return '干声文件缺少文件名，请重新选择';
+  const dot = name.lastIndexOf('.');
+  const extension = dot >= 0 ? name.slice(dot).toLowerCase() : '';
+  if (!IP_VOICE_SAMPLE_EXTENSIONS.includes(extension)) {
+    return `声音克隆仅支持 WAV / MP3 / M4A 格式，当前文件类型为 ${extension || '（无扩展名）'}`;
+  }
+  const size = Number(file.size) || 0;
+  if (size <= 0) return '上传的干声文件内容为空（0 字节），请重新录音或导出';
+  if (size > IP_VOICE_SAMPLE_MAX_BYTES) {
+    return `干声文件过大：${Math.round(size / 1024 / 1024)} MB，上限 20MB，请压缩或裁剪后重试`;
+  }
+  return null;
+}
+
+/** 取用户选择的 Provider（白名单校验；非法值回落到第一个可用项）。 */
+function ipVoiceSelectedProvider() {
+  const select = ipVoiceNode('providerSelect');
+  const raw = piText(select && select.value).trim().toLowerCase();
+  if (IP_VOICE_CLONE_PROVIDERS.includes(raw)) return raw;
+  return IP_VOICE_CLONE_PROVIDERS[0];
+}
+
+/** 清空干声选择的已选值（避免同一文件再次选择时 change 不触发）。 */
+function ipVoiceResetSampleInput() {
+  const input = ipVoiceNode('sampleInput');
+  if (!input) return;
+  try {
+    input.value = '';
+  } catch (err) {
+    /* 某些浏览器不允许置空，忽略即可 */
+  }
+}
+
+/** 停掉克隆轮询并恢复按钮可用性。 */
+function ipVoiceClearCloneTimer() {
+  if (ipVoiceState.cloneTimer) {
+    clearInterval(ipVoiceState.cloneTimer);
+    ipVoiceState.cloneTimer = null;
+  }
+  ipVoiceState.cloning = false;
+  const btn = ipVoiceNode('cloneBtn');
+  if (btn) btn.disabled = false;
+}
+
+/** 停掉试听轮询并恢复按钮可用性。 */
+function ipVoiceClearPreviewTimer() {
+  if (ipVoiceState.previewTimer) {
+    clearInterval(ipVoiceState.previewTimer);
+    ipVoiceState.previewTimer = null;
+  }
+  ipVoiceState.previewing = false;
+  ipVoiceSyncState(ipVoiceCurrentProfile());
+}
+
+/** 取当前正在编辑的档案对象（未保存时返回 null）。 */
+function ipVoiceCurrentProfile() {
+  const id = ipProfileState.currentId;
+  if (!id) return null;
+  const list = Array.isArray(ipProfileState.profiles) ? ipProfileState.profiles : [];
+  const hit = list.find((item) => piText(item && item.id) === id);
+  return hit && typeof hit === 'object' ? hit : null;
+}
+
+/**
+ * 把克隆结果写回当前档案对象（仅内存 + 刷新列表/状态，落盘由后端完成）。
+ * 关键：只写后端明确返回的 voice_id / provider，绝不伪造。
+ */
+function ipVoiceApplyCloneResult(voiceId, provider) {
+  const id = ipProfileState.currentId;
+  const list = Array.isArray(ipProfileState.profiles) ? ipProfileState.profiles : [];
+  const hit = list.find((item) => piText(item && item.id) === id);
+  if (hit) {
+    hit.voice_id = piText(voiceId).trim() || null;
+    if (IP_VOICE_CLONE_PROVIDERS.includes(piText(provider).trim().toLowerCase())) {
+      hit.voice_provider = piText(provider).trim().toLowerCase();
+    }
+  }
+  ipRenderProfileList();
+  ipVoiceSyncState(hit || null);
+  return hit || null;
+}
+
+/** 克隆任务失败：原样展示后端中文修复指引（按 error.code 归类），不写回任何 voice_id。 */
+function ipVoiceHandleCloneFailure(job) {
+  const err = job && typeof job.error === 'object' && job.error ? job.error : null;
+  const code = piText((err && err.code) || (job && job.errorCode)).trim();
+  const message = piText((err && err.message) || (job && job.error)).trim()
+    || '声纹克隆失败，请稍后重试';
+  const hints = {
+    MISSING_API_KEY: '请先在弹窗的「云端声纹 Key 配置」区填写对应服务商的 API Key，再重新克隆。',
+    AUTH_FAILED: 'Key 无效或已过期：请重新生成 Key 并保存后再试。',
+    AUDIO_TOO_SHORT: '干声过短：请上传 15 秒以上的清晰人声（建议 15~60 秒）。',
+    LOW_SNR: '干声信噪比过低：请在安静环境重新录制，避免背景音乐与杂音。',
+    FALLBACK_REQUIRED: '当前 Provider 不支持克隆声纹，请改用 FishAudio / MiniMax / ElevenLabs。',
+    INVALID_PROVIDER: '服务商不被支持：请重新选择 FishAudio / MiniMax / ElevenLabs。',
+    INVALID_AUDIO: '干声文件不合规：请上传真实的 WAV / MP3 / M4A 人声。',
+  };
+  const hint = hints[code] || '';
+  const detail = hint && !message.includes(hint) ? `${message}；${hint}` : message;
+  ipVoiceSetError(detail);
+  ipVoiceSetStatus(`克隆失败：${detail}`, 'error');
+  showToast(`声纹克隆失败：${detail}`, 'error');
+}
+
+/** 轮询克隆任务：completed → 写回声纹并启用试听；failed → 展示修复指引。 */
+function ipVoiceStartClonePolling(jobId) {
+  if (ipVoiceState.cloneTimer) {
+    clearInterval(ipVoiceState.cloneTimer);
+    ipVoiceState.cloneTimer = null;
+  }
+  const poll = async () => {
+    try {
+      const data = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
+      const job = data.job && typeof data.job === 'object' ? data.job : {};
+      const status = piText(job.status).trim();
+
+      if (status === 'failed') {
+        ipVoiceClearCloneTimer();
+        ipVoiceHandleCloneFailure(job);
+        return;
+      }
+      if (status === 'completed' || status === 'done') {
+        ipVoiceClearCloneTimer();
+        const result = job.result && typeof job.result === 'object' ? job.result : {};
+        const voiceId = piText(result.voice_id).trim();
+        const provider = piText(result.provider).trim();
+        if (!voiceId) {
+          // 后端返回成功但没有 voice_id：绝不伪造，按失败处理。
+          ipVoiceHandleCloneFailure({
+            error: {
+              code: 'PROVIDER_ERROR',
+              message: '服务端未返回可用的 voice_id，请稍后重试或更换服务商',
+            },
+          });
+          return;
+        }
+        ipVoiceSetError('');
+        ipVoiceApplyCloneResult(voiceId, provider);
+        ipVoiceSetStatus(`声纹克隆完成（${provider || '已记录'}）`, 'success');
+        showToast('声纹克隆完成，已写入 IP 档案', 'success');
+        // 刷新档案列表：后端已把 voice_id / voice_provider 落盘，同步「已有声纹」标记。
+        try {
+          await ipRefreshProfileList({ silent: true });
+          if (typeof piLoadProfiles === 'function') await piLoadProfiles();
+          ipVoiceSyncState(ipVoiceCurrentProfile());
+        } catch (err) {
+          /* 刷新失败不影响已完成的克隆：状态行已就地更新 */
+        }
+        return;
+      }
+      // running / queued：刷新进度文案（按钮保持禁用）。
+      const progress = Number(job.progress);
+      const label = piText(job.message).trim() || '正在克隆声纹…';
+      ipVoiceSetStatus(Number.isFinite(progress) ? `${label}（${progress}%）` : label);
+    } catch (err) {
+      if (err && err.status === 404) {
+        ipVoiceClearCloneTimer();
+        ipVoiceHandleCloneFailure({
+          error: {
+            code: 'PROVIDER_ERROR',
+            message: `声纹克隆任务 ${jobId} 不存在或已被清理：请重新点击「克隆声纹」`,
+          },
+        });
+      }
+      // 其他网络抖动：保持轮询，等待下一次。
+    }
+  };
+  poll();
+  ipVoiceState.cloneTimer = setInterval(poll, IP_VOICE_POLL_MS);
+}
+
+/** 点击「克隆声纹」：预校验 → multipart POST → 轮询 job。 */
+async function ipVoiceClone() {
+  if (ipVoiceState.cloning) return;
+  ipVoiceSetError('');
+  const profileId = ipProfileState.currentId;
+  if (!profileId) {
+    ipVoiceSetError('请先保存档案，再克隆声纹（声纹要写回档案，未保存无法归属）');
+    ipVoiceSetStatus('请先保存档案', 'error');
+    return;
+  }
+  const input = ipVoiceNode('sampleInput');
+  const file = input && input.files && input.files[0] ? input.files[0] : null;
+  const problem = ipVoiceValidateSample(file);
+  if (problem) {
+    ipVoiceSetError(problem);
+    ipVoiceSetStatus(problem, 'error');
+    ipVoiceResetSampleInput();
+    return;
+  }
+  const provider = ipVoiceSelectedProvider();
+  const btn = ipVoiceNode('cloneBtn');
+  ipVoiceState.cloning = true;
+  if (btn) btn.disabled = true;
+  ipVoiceSetStatus(`正在上传干声到 ${provider} 克隆声纹…`);
+
+  const form = new FormData();
+  // part 名固定为 file + provider：服务端 handle_clone_voice 只认这两个名字。
+  form.append('file', file, file.name);
+  form.append('provider', provider);
+  try {
+    const res = await apiFetch(`/api/ip-profiles/${encodeURIComponent(profileId)}/clone-voice`, {
+      method: 'POST',
+      body: form,
+    });
+    let data = {};
+    try {
+      data = await res.json();
+    } catch (err) {
+      data = {};
+    }
+    if (!res.ok) {
+      // 服务端错误（422 干声不合规 / 404 档案不存在 / 502 Provider 失败）原样展示。
+      const message = piText(data.message) || `声纹克隆提交失败（HTTP ${res.status}）`;
+      ipVoiceClearCloneTimer();
+      ipVoiceSetError(message);
+      ipVoiceSetStatus(`克隆失败：${message}`, 'error');
+      showToast(`声纹克隆失败：${message}`, 'error');
+      return;
+    }
+    const jobId = piText(data.job_id).trim() || piText(data.job && data.job.id).trim();
+    if (!jobId) {
+      ipVoiceClearCloneTimer();
+      ipVoiceSetError('声纹克隆任务未返回 job_id，请在服务端日志中确认任务是否创建成功');
+      return;
+    }
+    ipVoiceResetSampleInput();
+    ipVoiceStartClonePolling(jobId);
+  } catch (err) {
+    ipVoiceClearCloneTimer();
+    const message = piText(err && err.message).trim() || '声纹克隆请求失败';
+    ipVoiceSetError(message);
+    ipVoiceSetStatus(`克隆失败：${message}`, 'error');
+    showToast(`声纹克隆失败：${message}`, 'error');
+  }
+}
+
+/** 点击「试听当前声纹」：POST /preview-voice → 轮询 → 播放 audio_url。 */
+async function ipVoicePreview() {
+  if (ipVoiceState.previewing) return;
+  ipVoiceSetError('');
+  const profileId = ipProfileState.currentId;
+  if (!profileId) {
+    ipVoiceSetError('请先保存档案，再试听声纹');
+    return;
+  }
+  const profile = ipVoiceCurrentProfile();
+  const voiceId = piText(profile && profile.voice_id).trim();
+  const recorded = piText(profile && profile.voice_provider).trim().toLowerCase();
+  const provider = IP_VOICE_CLONE_PROVIDERS.includes(recorded)
+    ? recorded
+    : ipVoiceSelectedProvider();
+  if (!voiceId) {
+    ipVoiceSetError('当前档案还没有克隆成功的声纹：请先上传干声并点击「克隆声纹」');
+    return;
+  }
+  const textInput = ipVoiceNode('previewText');
+  const rawText = piText(textInput && textInput.value).trim();
+  const text = rawText || IP_VOICE_PREVIEW_DEFAULT_TEXT;
+  if (text.length > IP_VOICE_PREVIEW_MAX_CHARS) {
+    ipVoiceSetError(
+      `试听文本过长：${text.length} 字，上限 ${IP_VOICE_PREVIEW_MAX_CHARS} 字，请精简后重试`,
+    );
+    return;
+  }
+  ipVoiceState.previewing = true;
+  ipVoiceSyncState(profile);
+  try {
+    const data = await api(`/api/ip-profiles/${encodeURIComponent(profileId)}/preview-voice`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, provider, voice_id: voiceId }),
+    });
+    const jobId = piText(data.job_id).trim() || piText(data.job && data.job.id).trim();
+    if (!jobId) {
+      ipVoiceClearPreviewTimer();
+      ipVoiceSetError('试听任务未返回 job_id，请稍后重试');
+      return;
+    }
+    ipVoiceStartPreviewPolling(jobId);
+  } catch (err) {
+    ipVoiceClearPreviewTimer();
+    const message = piText(err && err.message).trim() || '试听合成失败';
+    ipVoiceSetError(message);
+    showToast(`试听合成失败：${message}`, 'error');
+  }
+}
+
+/** 轮询试听任务：completed → 把 audio_url 塞进 <audio> 播放。 */
+function ipVoiceStartPreviewPolling(jobId) {
+  if (ipVoiceState.previewTimer) {
+    clearInterval(ipVoiceState.previewTimer);
+    ipVoiceState.previewTimer = null;
+  }
+  const poll = async () => {
+    try {
+      const data = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
+      const job = data.job && typeof data.job === 'object' ? data.job : {};
+      const status = piText(job.status).trim();
+      if (status === 'failed') {
+        ipVoiceClearPreviewTimer();
+        const message = piText(job.error).trim() || '试听合成失败，请稍后重试';
+        ipVoiceSetError(message);
+        showToast(`试听合成失败：${message}`, 'error');
+        return;
+      }
+      if (status === 'completed' || status === 'done') {
+        ipVoiceClearPreviewTimer();
+        const result = job.result && typeof job.result === 'object' ? job.result : {};
+        const audioUrl = piText(result.audio_url).trim();
+        if (!audioUrl) {
+          ipVoiceSetError('试听任务未返回 audio_url，请稍后重试');
+          return;
+        }
+        const audio = ipVoiceNode('previewAudio');
+        if (!audio) {
+          ipVoiceSetError('页面缺少试听播放器（#ip-profile-preview-audio），请刷新页面重试');
+          return;
+        }
+        audio.src = audioUrl;
+        try {
+          const played = audio.play();
+          if (played && typeof played.catch === 'function') played.catch(() => {});
+        } catch (err) {
+          /* 自动播放被浏览器拦截：用户仍可点播放器手动播放 */
+        }
+        ipVoiceSetError('');
+        ipVoiceSetStatus('试听音频已生成，正在播放…', 'success');
+        return;
+      }
+      const label = piText(job.message).trim() || '正在合成试听音频…';
+      ipVoiceSetStatus(label);
+    } catch (err) {
+      if (err && err.status === 404) {
+        ipVoiceClearPreviewTimer();
+        ipVoiceSetError(`试听任务 ${jobId} 不存在或已被清理，请重新点击「试听当前声纹」`);
+      }
+    }
+  };
+  poll();
+  ipVoiceState.previewTimer = setInterval(poll, IP_VOICE_POLL_MS);
+}
+
+/** 绑定声纹克隆与试听交互（幂等）。 */
+function bindIpProfileVoice() {
+  if (bindIpProfileVoice._bound) return;
+  bindIpProfileVoice._bound = true;
+
+  const cloneBtn = ipVoiceNode('cloneBtn');
+  cloneBtn?.addEventListener('click', (event) => {
+    event.preventDefault();
+    ipVoiceClone();
+  });
+
+  const previewBtn = ipVoiceNode('previewBtn');
+  previewBtn?.addEventListener('click', (event) => {
+    event.preventDefault();
+    ipVoicePreview();
+  });
+
+  // 选了干声就清掉上一次的红字，避免「换好文件还红着」的错觉。
+  const sampleInput = ipVoiceNode('sampleInput');
+  sampleInput?.addEventListener('change', () => {
+    ipVoiceSetError('');
+  });
+
+  // Provider 下拉默认值兜底：index.html 缺失该节点时按白名单首项渲染状态。
+  const select = ipVoiceNode('providerSelect');
+  if (select && !IP_VOICE_CLONE_PROVIDERS.includes(piText(select.value).trim().toLowerCase())) {
+    select.value = IP_VOICE_CLONE_PROVIDERS[0];
+  }
+
+  // 弹窗打开 / 表单切换档案时同步声纹状态（包装挂尾钩子，不改既有函数体）。
+  if (typeof ipLoadProfileIntoForm === 'function') {
+    const originalLoad = ipLoadProfileIntoForm;
+    ipLoadProfileIntoForm = function wrappedIpLoadProfileIntoForm(profile, ...rest) {
+      const result = originalLoad.call(this, profile, ...rest);
+      ipVoiceClearCloneTimer();
+      ipVoiceClearPreviewTimer();
+      ipVoiceSetError('');
+      ipVoiceSetStatus('');
+      ipVoiceSyncState(profile && typeof profile === 'object' ? profile : null);
+      return result;
+    };
+  }
+  if (typeof ipResetProfileForm === 'function') {
+    const originalReset = ipResetProfileForm;
+    ipResetProfileForm = function wrappedIpResetProfileForm(...args) {
+      const result = originalReset.apply(this, args);
+      ipVoiceClearCloneTimer();
+      ipVoiceClearPreviewTimer();
+      ipVoiceSetError('');
+      ipVoiceSetStatus('');
+      ipVoiceSyncState(null);
+      return result;
+    };
+  }
+  if (typeof ipOpenProfileModal === 'function') {
+    const originalOpen = ipOpenProfileModal;
+    ipOpenProfileModal = async function wrappedIpOpenProfileModal(...args) {
+      const result = await originalOpen.apply(this, args);
+      ipVoiceSyncState(ipVoiceCurrentProfile());
+      return result;
+    };
+  }
+
+  ipVoiceSyncState(ipVoiceCurrentProfile());
+}
+
+piDeferUntilDeclarations(bindIpProfileVoice);
+
+// Project IP 头部「IP 档案管理」按钮：此前没有任何监听（死按钮），
+// 用户只能绕道顶栏「IP 声纹库」进弹窗。这里补上接线（幂等）。
+function bindProjectIpManageButton() {
+  if (bindProjectIpManageButton._bound) return;
+  bindProjectIpManageButton._bound = true;
+  const btn = document.getElementById('pi-profile-manage');
+  if (!btn) return;
+  btn.addEventListener('click', (event) => {
+    event.preventDefault();
+    ipOpenProfileModal();
+  });
+}
+
+piDeferUntilDeclarations(bindProjectIpManageButton);
 
 // ── 启动（必须位于所有模块级 const/let 声明之后，避免 TDZ）────────────────────
 // 先把延后的模块级绑定入口跑完（此刻所有 const/let 均已求值，绝无 TDZ），

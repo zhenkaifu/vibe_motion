@@ -2674,6 +2674,24 @@ body[data-studio-mode="project-ip"] .pi-voice-upload-block .btn {
   align-self: flex-start;
 }
 
+/* 声纹服务商选择行（T13d2a）：与上方 label 同款字号，不改既有 pi-* 组件 */
+body[data-studio-mode="project-ip"] .pi-voice-provider-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+body[data-studio-mode="project-ip"] .pi-voice-provider-row label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted-strong);
+}
+
+/* 试听台词输入框：复用 pi-input 的冷调外观，占满弹窗列宽 */
+body[data-studio-mode="project-ip"] .pi-voice-preview .pi-input {
+  width: 100%;
+}
+
 body[data-studio-mode="project-ip"] .pi-voice-preview {
   display: flex;
   flex-direction: column;

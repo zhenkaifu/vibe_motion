@@ -777,6 +777,14 @@
                 accept=".mp3,.wav,.m4a"
               />
               <div class="muted-sm" id="ip-profile-voice-sample-hint">建议 15~60 秒、无背景音乐的清晰人声，支持 MP3 / WAV / M4A。</div>
+              <div class="pi-voice-provider-row">
+                <label for="ip-profile-voice-provider">声纹服务商（provider）</label>
+                <select id="ip-profile-voice-provider" class="pi-select">
+                  <option value="fish_audio">FishAudio（需 FISH_AUDIO_API_KEY）</option>
+                  <option value="minimax">MiniMax（需 MINIMAX_API_KEY）</option>
+                  <option value="elevenlabs">ElevenLabs（需 ELEVENLABS_API_KEY）</option>
+                </select>
+              </div>
               <button type="button" class="btn btn-gold btn-sm" id="ip-profile-clone-voice">✦ 克隆声纹</button>
               <div class="pi-field-error" id="ip-profile-voice-error"></div>
               <div class="pi-status-line" id="ip-profile-clone-status" aria-live="polite"></div>
@@ -788,6 +796,13 @@
               <h4>声纹试听</h4>
               <button type="button" class="btn btn-ghost btn-sm" id="ip-profile-preview-voice">▶ 试听当前声纹</button>
             </div>
+            <input
+              id="ip-profile-preview-text"
+              class="pi-input"
+              type="text"
+              maxlength="500"
+              placeholder="试听台词（≤500 字），例如：这个项目，我先替你们用过一遍了"
+            />
             <audio id="ip-profile-preview-audio" controls preload="none"></audio>
             <div class="muted-sm" id="ip-profile-voice-state">尚未克隆声纹</div>
           </div>
