@@ -59,15 +59,23 @@ def convert_to_render_bgm(audio_path: Path, output_wav: Path, sample_rate: int =
     254（``-2``，即 ENOENT）且 stderr 为空，直接 ``check=True`` 只会冒出
     ``Command [...] returned non-zero exit status 254``，完全看不出是「BGM 源文件
     失联」——这正是「模版/工程目录搬迁后无法出片」最典型的报错形态。
+
+    除直接校验 ``audio_path`` 外，这里还会按**文件名**在 ``templates/bgm`` 下把悬空
+    的旧绝对路径自愈回本仓库内的同名音频：``templates/library/*.json`` 里存的是入库
+    当时的绝对路径，工程目录改名/搬迁后它们会集体悬空。这样即便模版数据早于仓库
+    搬迁，也能落在真实文件上，而不是在 ffmpeg 处炸出一个只有退出码 254 的哑错误。
     """
     audio_path = Path(audio_path)
     output_wav = Path(output_wav)
     ensure_ffmpeg()
     if not audio_path.is_file():
-        raise FileNotFoundError(
-            f"背景音乐源文件不存在：{audio_path}"
-            "（模版/工程目录搬迁后绝对路径会悬空，请在音乐库重新上传该音频或为模版替换 BGM）"
-        )
+        healed = _heal_bgm_source(audio_path)
+        if healed is None:
+            raise FileNotFoundError(
+                f"背景音乐源文件不存在：{audio_path}"
+                "（模版/工程目录搬迁后绝对路径会悬空，请在音乐库重新上传该音频或为模版替换 BGM）"
+            )
+        audio_path = healed
     output_wav.parent.mkdir(parents=True, exist_ok=True)
     try:
         subprocess.run(
@@ -90,6 +98,27 @@ def convert_to_render_bgm(audio_path: Path, output_wav: Path, sample_rate: int =
             + (f"；ffmpeg 输出：{detail}" if detail else "")
         ) from exc
     return output_wav
+
+
+def _heal_bgm_source(audio_path: Path) -> Path | None:
+    """把悬空的 BGM 绝对路径按**同名文件**在 ``templates/bgm`` 下找回真实路径。
+
+    纯只读：不创建文件、不改写条目；定位不到时返回 ``None``（由调用方显式报错）。
+    ``music_library`` 属可选依赖，导入失败时静默降级为「无法自愈」。
+    """
+    try:
+        try:
+            from .music_library import resolve_bgm_path
+        except ImportError:
+            from music_library import resolve_bgm_path
+    except ImportError:
+        return None
+    try:
+        candidate = resolve_bgm_path({"path": str(audio_path), "filename": audio_path.name})
+    except Exception:
+        # 自愈只是兜底增强：任何异常都不得掩盖调用方那句可读的中文报错。
+        return None
+    return Path(candidate) if candidate else None
 
 
 def _frame_signal(samples: np.ndarray, frame_size: int = FRAME_SIZE, hop: int = HOP_LENGTH) -> np.ndarray:

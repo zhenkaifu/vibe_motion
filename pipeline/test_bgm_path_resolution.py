@@ -13,10 +13,12 @@
 """
 from __future__ import annotations
 
+import io
 import subprocess
 import sys
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +26,7 @@ PIPELINE_DIR = Path(__file__).resolve().parent
 
 sys.path.insert(0, str(PIPELINE_DIR))
 
+from music_analysis import convert_to_render_bgm  # noqa: E402
 from music_library import (  # noqa: E402
     BGM_PRESETS_DIR,
     BGM_UPLOADS_DIR,
@@ -113,6 +116,51 @@ class ResolveBgmPathTest(unittest.TestCase):
             resolve_bgm_path(entry)
             self.assertEqual(entry, snapshot, "resolve_bgm_path 不得修改条目")
             self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), before, "不得创建文件")
+
+
+class ConvertToRenderBgmHealsDanglingSourceTest(unittest.TestCase):
+    """``convert_to_render_bgm`` 收到悬空旧绝对路径时必须自愈，而不是哑炸 exit 254。
+
+    真实故障形态：``templates/library/*.json`` 里存的是工程改名前的旧绝对路径
+    （``.../anything2explainer/templates/bgm/uploads/xxx.wav``），文件早已不在那里，
+    渲染前转码 BGM 的 ffmpeg 于是返回 254，用户只看到一串 ``Command [...] returned
+    non-zero exit status 254``。此时只要仓库 ``templates/bgm`` 下有同名音频，就应当
+    自愈到真实文件并正常产出 WAV。
+    """
+
+    def test_dangling_source_is_healed_by_same_name_file(self) -> None:
+        BGM_UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+        probe = BGM_UPLOADS_DIR / "_t_convert_heal_probe.wav"
+        # 1 秒静音 8kHz 单声道 16bit PCM，保证真实 ffmpeg 能解码
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(8000)
+            wf.writeframes(b"\x00\x00" * 8000)
+        probe.write_bytes(buf.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "bgm.wav"
+            dangling = Path("/nonexistent/old-project/templates/bgm/uploads") / probe.name
+            try:
+                result = convert_to_render_bgm(dangling, out, 48000)
+            finally:
+                probe.unlink(missing_ok=True)
+            self.assertEqual(Path(result), out)
+            self.assertTrue(out.is_file() and out.stat().st_size > 0, "自愈后必须真的产出 BGM WAV")
+
+    def test_still_raises_readable_error_when_nothing_can_be_resolved(self) -> None:
+        """自愈只能兜底，不能把「找不到」变成静默成功。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "bgm.wav"
+            with self.assertRaises(FileNotFoundError) as ctx:
+                convert_to_render_bgm(
+                    Path("/nonexistent/old-project/templates/bgm/uploads/definitely-absent.wav"),
+                    out,
+                )
+            self.assertIn("背景音乐源文件不存在", str(ctx.exception))
+            self.assertFalse(out.exists(), "失败时不得残留半截输出")
 
 
 class SeparateExistingBgmStrictnessTest(unittest.TestCase):
