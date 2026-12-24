@@ -11,13 +11,177 @@ from typing import Any
 
 try:
     from .art_direction import ensure_scene_art, normalize_direction
+    from .scene_animator import (
+        ARCHETYPES,
+        build_fallback_visual_payload,
+        build_shot_visual_payloads,
+        normalize_visual_payload,
+        select_shot_archetype,
+        validate_visual_payload,
+    )
     from .visual_themes import resolve_visual_style
 except ImportError:
     from art_direction import ensure_scene_art, normalize_direction
+    from scene_animator import (
+        ARCHETYPES,
+        build_fallback_visual_payload,
+        build_shot_visual_payloads,
+        normalize_visual_payload,
+        select_shot_archetype,
+        validate_visual_payload,
+    )
     from visual_themes import resolve_visual_style
 
 PUNCTUATION = "。．，,、；;：:—–－-…·~～！？!?"
 TRANSITIONS = ("zoom-cut", "slide-left", "wipe-up", "slide-right", "scale-drop")
+
+# 电影级镜头导演契约（与 remotion/src/director/types.ts 对齐）
+SHOT_ARCHETYPES: tuple[str, ...] = ARCHETYPES
+CINEMA_TRANSITIONS: tuple[str, ...] = ("mask-wipe", "zoom-through", "light-sweep", "cross-slide")
+CAMERA_MOVES: tuple[str, ...] = ("dolly_in", "pan_soft", "tilt_3d", "static_lock")
+MAX_BEAT_ACCENTS_PER_SHOT = 3
+MIN_BEAT_ACCENT_GAP_FRAMES = 18
+
+
+def _normalize_transition_value(value: Any) -> str:
+    return str(value or "").strip().lower().replace("_", "-")
+
+
+def choose_camera_move(archetype: str, shot_index: int = 0) -> str:
+    """按构图原型匹配运镜（dolly_in / pan_soft / tilt_3d / static_lock）。"""
+    mapping = {
+        "kinetic_hero": "dolly_in",
+        "split_compare": "pan_soft" if shot_index % 2 == 0 else "static_lock",
+        "metric_spotlight": "dolly_in",
+        "bento_showcase": "tilt_3d",
+        "timeline_flow": "pan_soft",
+        "quote_cinema": "static_lock",
+        "isometric_diagram": "tilt_3d",
+        "visual_metaphor": "dolly_in",
+    }
+    move = mapping.get(archetype, "dolly_in")
+    return move if move in CAMERA_MOVES else "dolly_in"
+
+
+def compute_beat_accent_frames(
+    start_frame: int,
+    duration_in_frames: int,
+    downbeat_frames: list[int] | None = None,
+    beat_frames: list[int] | None = None,
+) -> list[int]:
+    """把全局音乐重拍映射为镜头局部 ``beatAccentFrames``（克制稀疏：≤3 个且间隔 ≥18 帧）。
+
+    优先选用重拍（downbeat），若镜头内没有重拍再参考普通节拍或句首 0 帧；
+    返回值全部是相对镜头起点的局部帧号，便于 ShotStage 在 Sequence 内直接使用。
+    """
+    dur = max(1, int(duration_in_frames))
+    s0 = int(start_frame)
+    pool = [int(f) for f in (downbeat_frames or []) if s0 + 2 <= int(f) <= s0 + dur - 10]
+    if not pool:
+        pool = [int(f) for f in (beat_frames or []) if s0 + 4 <= int(f) <= s0 + dur - 12]
+    locals_sorted = sorted({max(0, f - s0) for f in pool})
+    if not locals_sorted:
+        locals_sorted = [0] if dur >= 8 else []
+
+    # 间隔抽稀
+    thinned: list[int] = []
+    for f in locals_sorted:
+        if not thinned or f - thinned[-1] >= MIN_BEAT_ACCENT_GAP_FRAMES:
+            thinned.append(f)
+    if len(thinned) > MAX_BEAT_ACCENTS_PER_SHOT:
+        last_idx = len(thinned) - 1
+        idxs = sorted({0, round(last_idx / 2), last_idx})
+        thinned = [thinned[i] for i in idxs]
+    return [f for f in thinned if 0 <= f < dur][:MAX_BEAT_ACCENTS_PER_SHOT]
+
+
+def validate_aesthetic_plan(plan: dict[str, Any]) -> list[str]:
+    """美学规则护栏校验：相邻原型不重复、字数密度受控、转场/运镜/节拍枚举合法。"""
+    failures: list[str] = []
+    shots = plan.get("shots") if isinstance(plan, dict) else None
+    if not isinstance(shots, list) or not shots:
+        return ["美学校验：shots 为空或非法"]
+
+    prev_arch: str | None = None
+    for idx, shot in enumerate(shots):
+        label = shot.get("id") or f"shot-{idx}"
+        arch = shot.get("archetype")
+        if arch not in SHOT_ARCHETYPES:
+            failures.append(f"{label} 非法 archetype：{arch!r}")
+        elif prev_arch is not None and arch == prev_arch:
+            failures.append(f"{label} 与上一镜重复构图原型：{arch}")
+        prev_arch = arch if isinstance(arch, str) else None
+
+        trans = _normalize_transition_value(shot.get("transitionIn"))
+        if trans not in CINEMA_TRANSITIONS:
+            failures.append(f"{label} 非法 transitionIn：{shot.get('transitionIn')!r}")
+        if shot.get("cameraMove") not in CAMERA_MOVES:
+            failures.append(f"{label} 非法 cameraMove：{shot.get('cameraMove')!r}")
+
+        dur = int(shot.get("durationInFrames") or 0)
+        beats = shot.get("beatAccentFrames")
+        if not isinstance(beats, list):
+            failures.append(f"{label} beatAccentFrames 必须是数组")
+        else:
+            if len(beats) > MAX_BEAT_ACCENTS_PER_SHOT:
+                failures.append(f"{label} beatAccentFrames 过密（{len(beats)} 个，上限 {MAX_BEAT_ACCENTS_PER_SHOT}）")
+            prev_b: int | None = None
+            for b in beats:
+                if not isinstance(b, int) or isinstance(b, bool) or b < 0 or b >= max(1, dur):
+                    failures.append(f"{label} beatAccentFrames 越界：{b!r}")
+                elif prev_b is not None and b - prev_b < MIN_BEAT_ACCENT_GAP_FRAMES:
+                    failures.append(f"{label} beatAccentFrames 间隔过密：{b - prev_b} 帧")
+                if isinstance(b, int):
+                    prev_b = b
+
+        payload_errors = validate_visual_payload(shot.get("visualPayload"), str(arch or ""))
+        failures.extend(f"{label} visualPayload：{msg}" for msg in payload_errors)
+    return failures
+
+
+def enforce_aesthetic_plan(plan: dict[str, Any]) -> dict[str, Any]:
+    """自动修正镜头的美学护栏违例（原地修正并返回 plan）。"""
+    shots = plan.get("shots") if isinstance(plan, dict) else []
+    if not isinstance(shots, list):
+        return plan
+    metadata = plan.get("metadata") if isinstance(plan.get("metadata"), dict) else {}
+    rhythm = plan.get("rhythm") if isinstance(plan.get("rhythm"), dict) else {}
+    beat_frames = rhythm.get("beatFrames") if isinstance(rhythm.get("beatFrames"), list) else []
+    downbeat_frames = rhythm.get("downbeatFrames") if isinstance(rhythm.get("downbeatFrames"), list) else beat_frames
+    language = str(metadata.get("language") or "zh-CN")
+    chinese = language.lower().startswith("zh")
+
+    prev_arch: str | None = None
+    for idx, shot in enumerate(shots):
+        arch = shot.get("archetype")
+        if arch not in SHOT_ARCHETYPES or (prev_arch is not None and arch == prev_arch):
+            arch = select_shot_archetype(str(shot.get("text", "")), "hero", idx, prev_arch, is_opening=(idx == 0))
+        shot["archetype"] = arch
+        prev_arch = arch
+
+        trans = _normalize_transition_value(shot.get("transitionIn"))
+        if trans not in CINEMA_TRANSITIONS:
+            trans = CINEMA_TRANSITIONS[idx % len(CINEMA_TRANSITIONS)]
+        shot["transitionIn"] = trans
+
+        if shot.get("cameraMove") not in CAMERA_MOVES:
+            shot["cameraMove"] = choose_camera_move(arch, idx)
+
+        dur = int(shot.get("durationInFrames") or 0)
+        beats = shot.get("beatAccentFrames")
+        need_beats = not isinstance(beats, list) or len(beats) > MAX_BEAT_ACCENTS_PER_SHOT
+        if not need_beats and isinstance(beats, list):
+            for j, b in enumerate(beats):
+                if not isinstance(b, int) or b < 0 or b >= max(1, dur):
+                    need_beats = True
+                elif j > 0 and b - beats[j - 1] < MIN_BEAT_ACCENT_GAP_FRAMES:
+                    need_beats = True
+        if need_beats:
+            shot["beatAccentFrames"] = compute_beat_accent_frames(int(shot.get("startFrame") or 0), dur, downbeat_frames, beat_frames)
+
+        vp = normalize_visual_payload(shot.get("visualPayload"), arch, fallback_text=str(shot.get("text", "")), chinese=chinese, seed_index=idx)
+        shot["visualPayload"] = vp
+    return plan
 
 
 def clean_display(value: str) -> str:
@@ -434,6 +598,7 @@ def build_director_plan(timeline: dict[str, Any]) -> dict[str, Any]:
         groups = group_cues(cues, fps) if cues else [[]]
         scene_shots: list[dict[str, Any]] = []
         cursor = scene["startFrame"]
+        prev_arch: str | None = shots[-1]["archetype"] if shots else None
         for shot_index, group in enumerate(groups):
             next_group = groups[shot_index + 1] if shot_index + 1 < len(groups) else None
             end = scene_end if next_group is None else next_group[0]["startFrame"] - 2
@@ -453,6 +618,31 @@ def build_director_plan(timeline: dict[str, Any]) -> dict[str, Any]:
             art_evt = next((e for e in evts if e["name"] == "art"), None)
             if art_evt:
                 prev_primary_sfx = str(art_evt.get("sound", ""))
+            global_idx = len(shots) + shot_index
+            is_opening = scene_index == 0 and shot_index == 0
+            is_summary = scene_index == len(timeline["scenes"]) - 1 and shot_index == len(groups) - 1
+            kind = "opening" if is_opening else ("summary" if is_summary else "explain")
+            archetype = select_shot_archetype(
+                cleaned_text,
+                str(scene.get("type") or "hero"),
+                global_idx,
+                prev_arch,
+                is_opening=is_opening,
+                is_summary=is_summary,
+            )
+            prev_arch = archetype
+            transition_in = CINEMA_TRANSITIONS[global_idx % len(CINEMA_TRANSITIONS)]
+            camera_move = choose_camera_move(archetype, global_idx)
+            accent_frames = compute_beat_accent_frames(cursor, shot_dur, downbeat_frames, beat_frames)
+            visual_payload = build_fallback_visual_payload(
+                archetype,
+                cleaned_text,
+                title=str(scene.get("title") or ""),
+                keywords=(scene.get("visual") or {}).get("keywords") if isinstance(scene.get("visual"), dict) else None,
+                scene_type=str(scene.get("type") or "hero"),
+                seed_index=global_idx,
+                chinese=chinese,
+            )
             scene_shots.append({
                 "id": f"{scene['id']}-shot-{shot_index + 1:02d}",
                 "sceneId": scene["id"],
@@ -463,15 +653,18 @@ def build_director_plan(timeline: dict[str, Any]) -> dict[str, Any]:
                 "durationInFrames": shot_dur,
                 "text": cleaned_text,
                 "events": evts,
-                "kind": "opening" if scene_index == 0 and shot_index == 0 else (
-                    "summary" if scene_index == len(timeline["scenes"]) - 1 else "explain"
-                ),
+                "kind": kind,
                 "variant": (scene_index + shot_index) % 4,
+                "archetype": archetype,
+                "transitionIn": transition_in,
+                "cameraMove": camera_move,
+                "beatAccentFrames": accent_frames,
+                "visualPayload": visual_payload,
             })
             cursor = end
         shots.extend(scene_shots)
 
-    return {
+    plan = {
         "metadata": {
             "title": metadata["title"],
             "fps": fps,
@@ -481,9 +674,11 @@ def build_director_plan(timeline: dict[str, Any]) -> dict[str, Any]:
             "visualStyleName": resolved_theme["themeName"],
             "customAccent": resolved_theme["customAccent"],
             "bpm": bpm,
+            "language": metadata.get("language", "zh-CN"),
             "soundDesign": "节拍与词级动画事件同步音效",
         },
         "artDirection": direction,
+        "themeTokens": resolved_theme["themeTokens"],
         "rhythm": {
             "bpm": bpm,
             "beatFrames": beat_frames,
@@ -492,6 +687,8 @@ def build_director_plan(timeline: dict[str, Any]) -> dict[str, Any]:
         "choreography": choreography,
         "shots": shots,
     }
+    enforce_aesthetic_plan(plan)
+    return plan
 
 
 def verify_director_plan(plan: dict[str, Any], timeline: dict[str, Any], min_shot: float = 2.8) -> list[str]:
