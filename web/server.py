@@ -89,6 +89,11 @@ from video_extractor import REFERENCES_DIR, VIDEO_EXTS, download_reference_video
 from visual_themes import list_visual_themes  # noqa: E402
 from vocal_separator import has_demucs  # noqa: E402
 
+try:  # VibeMotion 关键帧静帧审美预览服务（T23a1）
+    import vibemotion_preview
+except ImportError:  # pragma: no cover - 兼容包方式导入
+    from web import vibemotion_preview  # type: ignore  # noqa: E402
+
 # 项目启动视频（T11）三件套：仓库分析 / 分镜编排 / 渲染编排。
 # 与上面同理走「包优先」导入，保证异常类型与 ``pipeline.*`` 内部抛出的完全一致
 # （否则 except 匹配不到，可执行错误码会退化成 INTERNAL）。
@@ -2659,6 +2664,43 @@ async def handle_project_asset(request: web.Request) -> web.StreamResponse:
     return web.FileResponse(path)
 
 
+# ── VibeMotion 关键帧静帧审美预览（薄路由层，委托 vibemotion_preview）──────────────
+async def handle_vibemotion_preview_stills(request: web.Request) -> web.Response:
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response(
+            {"error": "请求体必须是合法 JSON 对象。", "code": "PREVIEW_INVALID_JSON"},
+            status=400,
+        )
+    try:
+        items = await asyncio.to_thread(vibemotion_preview.render_preview_stills, body)
+    except vibemotion_preview.PreviewValidationError as exc:
+        return web.json_response({"error": str(exc), "code": "PREVIEW_VALIDATION_FAILED"}, status=400)
+    except vibemotion_preview.PreviewRenderError as exc:
+        return web.json_response({"error": str(exc), "code": "PREVIEW_RENDER_FAILED"}, status=500)
+    except Exception as exc:  # pragma: no cover - 未预期异常同样显式报错，绝不伪装成功
+        return web.json_response(
+            {"error": f"关键帧预览发生未预期错误：{exc}", "code": "PREVIEW_INTERNAL_ERROR"},
+            status=500,
+        )
+    return web.json_response({"items": items, "count": len(items)})
+
+
+async def handle_vibemotion_preview_still_file(request: web.Request) -> web.StreamResponse:
+    filename = request.match_info.get("filename", "")
+    try:
+        path = vibemotion_preview.resolve_preview_still_path(filename)
+    except vibemotion_preview.PreviewValidationError as exc:
+        return web.json_response({"error": str(exc), "code": "PREVIEW_INVALID_FILENAME"}, status=400)
+    if not path.is_file():
+        return web.json_response(
+            {"error": "预览静帧不存在或已被清理，请重新生成关键帧预览。", "code": "PREVIEW_NOT_FOUND"},
+            status=404,
+        )
+    return web.FileResponse(path, headers={"Cache-Control": "no-store"})
+
+
 @web.middleware
 async def no_cache_ui_middleware(request: web.Request, handler: Any) -> web.StreamResponse:
     response = await handler(request)
@@ -2712,6 +2754,8 @@ def create_app() -> web.Application:
     app.router.add_get("/api/jobs/{job_id}", handle_get_job)
     app.router.add_get("/api/outputs/{filename}", handle_output_video)
     app.router.add_get("/api/renders", handle_list_renders)
+    app.router.add_post("/api/vibemotion/preview-stills", handle_vibemotion_preview_stills)
+    app.router.add_get("/api/vibemotion/preview-stills/{filename}", handle_vibemotion_preview_still_file)
     app.router.add_post("/api/projects/analyze", handle_analyze_project)
     app.router.add_post("/api/projects/assets", handle_upload_project_assets)
     app.router.add_post("/api/projects/plan", handle_plan_project)
