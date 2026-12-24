@@ -24,7 +24,7 @@ export const QuoteCinema: React.FC<ArchetypeComponentProps> = ({shot, payload, t
   const {fps} = useVideoConfig();
 
   const quoteText = (payload.quote?.text || payload.headline || shot.text || '').trim();
-  const author = (payload.quote?.author || payload.quote?.source || payload.kicker || '').trim();
+  const author = (payload.quote?.author || payload.quote?.source || '').trim();
   const lines = balanceLines(quoteText, 19, 3);
   const fontSize = fitFontSize(quoteText, [[22, 68], [32, 60], [44, 52]], 46);
 
@@ -89,7 +89,7 @@ export const QuoteCinema: React.FC<ArchetypeComponentProps> = ({shot, payload, t
           zIndex: 3,
         }}
       >
-        <KickerLabel text={author ? 'PERSPECTIVE · 视角' : 'QUOTE · 洞见'} theme={theme} fontSize={17} />
+        <KickerLabel text={(payload.kicker || (author ? 'PERSPECTIVE · 视角' : 'QUOTE · 洞见')).trim()} theme={theme} fontSize={17} />
 
         <MaskedRevealText
           lines={lines}

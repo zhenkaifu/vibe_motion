@@ -3,9 +3,10 @@ import {AbsoluteFill, Audio, Sequence, staticFile, useCurrentFrame} from 'remoti
 import type {VideoProps} from './types';
 import type {DirectorPlan} from './director/types';
 import {DirectedSubtitles} from './director/DirectedSubtitles';
-import {MotionBackground} from './director/MotionBackground';
-import {ShotStage} from './director/ShotStage';
+import {ShotStage, resolveShotPresentation} from './director/ShotStage';
 import {getVisualTheme, type VisualTheme} from './director/themes';
+import {Atmosphere} from './motion/Atmosphere';
+import {CinemaTransitionWrapper} from './motion/Transitions';
 
 export type DirectedVideoProps = VideoProps & {plan: DirectorPlan};
 
@@ -42,7 +43,16 @@ export const DirectedVideo: React.FC<DirectedVideoProps> = ({timeline, plan}) =>
         * { -webkit-font-smoothing: antialiased; box-sizing: border-box; }
       `}</style>
 
-      <MotionBackground theme={theme} seed={plan.artDirection.seed} />
+      <Atmosphere
+        primaryColor={theme.meshColors?.[0] ?? theme.accent}
+        secondaryColor={theme.meshColors?.[1] ?? theme.accentSecondary}
+        backgroundColor={theme.bg}
+        grainIntensity={theme.grainOpacity}
+        particleCount={theme.isLight ? 12 : 28}
+        vignette={theme.vignette}
+        seed={plan.artDirection.seed}
+        mesh={!theme.isLight}
+      />
 
       {metadata.hasAudio ? <Audio src={staticFile(metadata.audioFile)} /> : null}
       {metadata.hasAnimationSfx && metadata.animationSfxFile ? (
@@ -63,20 +73,28 @@ export const DirectedVideo: React.FC<DirectedVideoProps> = ({timeline, plan}) =>
         />
       ) : null}
 
-      {/* 逐句镜头（每 4-6 秒）渲染 AI 现编的独一无二具象动画（零重复、零卡顿） */}
+      {/* 逐镜电影原型舞台 + CinemaTransitionWrapper 电影级转场（零线性淡入淡出） */}
       {plan.shots.map((shot, globalIndex) => {
         const scene = sceneById.get(shot.sceneId);
         if (!scene) return null;
+        const pres = resolveShotPresentation(shot, globalIndex);
         return (
           <Sequence key={shot.id} from={shot.startFrame} durationInFrames={shot.durationInFrames}>
-            <ShotStage
-              scene={scene}
-              shot={shot}
-              globalShotIndex={globalIndex}
-              totalShots={totalShots}
-              domain={plan.artDirection.domain}
-              theme={theme}
-            />
+            <CinemaTransitionWrapper
+              transitionIn={pres.transitionIn}
+              inFrames={14}
+              outFrames={0}
+              accent={theme.accent}
+            >
+              <ShotStage
+                scene={scene}
+                shot={shot}
+                globalShotIndex={globalIndex}
+                totalShots={totalShots}
+                domain={plan.artDirection.domain}
+                theme={theme}
+              />
+            </CinemaTransitionWrapper>
             {metadata.hasTransitionSfx && shot.shotIndex === 0 && globalIndex > 0 ? (
               <Audio src={staticFile(metadata.transitionSfxFile)} volume={0.12} />
             ) : null}

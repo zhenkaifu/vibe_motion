@@ -34,7 +34,7 @@ const SideColumn: React.FC<{
         borderColor: textAlpha(accent, 0.24 + pulse * 0.22),
         boxShadow: `0 30px 80px ${textAlpha(accent, 0.12 + pulse * 0.1)}, inset 0 1px 0 ${textAlpha(accent, 0.35)}`,
       }}
-      contentStyle={{display: 'flex', flexDirection: 'column', gap: 20}}
+      contentStyle={{display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 20}}
     >
       <div style={{display: 'flex', alignItems: 'center', justifyContent: 'space-between'}}>
         <span
@@ -83,7 +83,7 @@ const SideColumn: React.FC<{
         }}
       />
 
-      <div style={{display: 'flex', flexDirection: 'column', gap: 16, marginTop: 4}}>
+      <div style={{display: 'flex', flexDirection: 'column', justifyContent: 'space-evenly', flex: 1, gap: 16, marginTop: 4}}>
         {points.map((pt, idx) => (
           <div
             key={`${pt}-${idx}`}

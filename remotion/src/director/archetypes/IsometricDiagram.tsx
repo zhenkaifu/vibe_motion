@@ -146,11 +146,11 @@ export const IsometricDiagram: React.FC<ArchetypeComponentProps> = ({shot, paylo
           >
             {layers.map((ly, i) => {
               // 自上而下渲染顺序：底层的 z 坐标最低
-              const fromBottom = i;
+              const fromBottom = layers.length - 1 - i;
               const targetZ = fromBottom * plateGapZ - (layers.length - 1) * plateGapZ * 0.35;
               const p = easeSpring(frame, fps, SPRING_CINEMA, 4 + staggerDelay(i, 8));
               const z = targetZ * (0.25 + 0.75 * p) + Math.sin(frame * 0.04 + i * 1.3) * 4;
-              const accent = fromBottom % 2 === 0 ? theme.accent : theme.accentSecondary;
+              const accent = i % 2 === 0 ? theme.accent : theme.accentSecondary;
 
               return (
                 <div
@@ -197,6 +197,38 @@ export const IsometricDiagram: React.FC<ArchetypeComponentProps> = ({shot, paylo
                     <circle cx="44" cy="44" r="5" fill={accent} />
                     <circle cx={plateW - 44} cy="44" r="5" fill={accent} />
                   </svg>
+                  {/* 层板顶面高对比标题（与左侧图例 L 序号一一对应） */}
+                  <div
+                    style={{
+                      position: 'absolute',
+                      left: 86,
+                      bottom: 18,
+                      right: 86,
+                      display: 'flex',
+                      alignItems: 'baseline',
+                      gap: 20,
+                      pointerEvents: 'none',
+                    }}
+                  >
+                    <span style={{fontFamily: theme.fontMono, fontSize: 26, fontWeight: 800, color: accent}}>
+                      {`L${i + 1}`}
+                    </span>
+                    <span
+                      style={{
+                        fontFamily: theme.fontDisplay,
+                        fontSize: 40,
+                        fontWeight: 800,
+                        color: theme.text,
+                        letterSpacing: '0.03em',
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        maxWidth: 390,
+                      }}
+                    >
+                      {ly.label}
+                    </span>
+                  </div>
                 </div>
               );
             })}
