@@ -99,6 +99,14 @@ export type IPBrandConfig = {
   catchphrase?: string;
   cta?: string;
   tagline?: string;
+  /**
+   * 克隆成功的声纹 id。`pipeline/project_runner.py::_voice_id` 会依次读
+   * `audio.voiceId` → `audio.voice_id` → `ipProfile.voiceId`；缺失时克隆型
+   * Provider 会明确报「缺少可用的 voice_id」，绝不静默回退系统音色。
+   */
+  voiceId?: string | null;
+  /** 实际克隆成功的 Provider 名（fish_audio / minimax / elevenlabs / local）。 */
+  voiceProvider?: string | null;
 };
 
 export type AspectRatio = '9:16' | '16:9';
@@ -157,6 +165,8 @@ export type ProjectAudio = {
   sfxFile: string | null;
   bgmFile: string | null;
   voiceProvider: string;
+  /** 与 `ipProfile.voiceId` 同源，供配音阶段换取克隆声纹。 */
+  voiceId?: string | null;
 };
 
 export type ProjectLaunchPlan = {

@@ -409,6 +409,13 @@ def _ui_payload() -> dict[str, Any]:
 
 
 def _ip_payload(ip: dict[str, Any]) -> dict[str, Any]:
+    """把档案字段映射成 plan.ipProfile（渲染层 IPBrandConfig 契约）。
+
+    ``voiceId`` 必须带上：``project_runner._voice_id`` 依次读
+    ``audio.voiceId`` → ``audio.voice_id`` → ``ipProfile.voiceId``。此前这里漏了它，
+    克隆成功的声纹在渲染阶段取不到 voice_id，配音直接抛
+    ``INVALID_ARGUMENT: 缺少可用的 voice_id``，等于克隆白做。
+    """
     return {
         "displayName": _text(ip.get("display_name")) or "创作者",
         "handle": _text(ip.get("handle")),
@@ -417,6 +424,8 @@ def _ip_payload(ip: dict[str, Any]) -> dict[str, Any]:
         "cta": _text(ip.get("cta")),
         "accentColor": _text(ip.get("accent_color")) or "#5E6AD2",
         "avatarFile": ip.get("avatar_file") if isinstance(ip.get("avatar_file"), str) else None,
+        "voiceId": _text(ip.get("voice_id")) or None,
+        "voiceProvider": _text(ip.get("voice_provider")) or None,
     }
 
 
@@ -706,6 +715,9 @@ def _assemble_plan(
             "sfxFile": None,
             "bgmFile": None,
             "voiceProvider": options["voice_provider"],
+            # 克隆成功的 voice_id 是配音必需输入：runner 优先读 audio.voiceId，
+            # 缺失时会一路读到 ipProfile.voiceId（两处都带上，避免只改一处漏掉）。
+            "voiceId": _text(ip.get("voice_id")) or None,
         },
         "scenes": scenes,
     }

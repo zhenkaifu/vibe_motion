@@ -60,6 +60,13 @@ DEFAULT_ACCENT_COLOR = "#4ECDC4"
 HANDLE_RE = re.compile(r"^@[A-Za-z0-9_]{1,48}$")
 #: 强调色必须是 #RRGGBB
 ACCENT_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+#: 可用于**克隆**声纹的 Provider 白名单。
+#:
+#: 刻意不含 ``edge_tts``：:class:`pipeline.voice_clone_extra.EdgeTTSProvider`
+#: 的 ``clone_voice`` 一律抛 ``FALLBACK_REQUIRED``（系统音色无法克隆）。若允许
+#: 把 ``edge_tts`` 记进 ``voice_provider``，前端就会把它当成「已克隆成功的声纹」，
+#: 从而退化成 SPEC 明令禁止的「静默切换系统音色伪装克隆成功」。
+VOICE_PROVIDERS = ("fish_audio", "minimax", "elevenlabs", "local")
 #: 文件名白名单字符（secure_filename 等价实现）
 _UNSAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 #: 档案 id 白名单：短 uuid4 十六进制，仅允许 [A-Za-z0-9_-]
@@ -80,6 +87,7 @@ _MUTABLE_FIELDS = (
     "accent_color",
     "avatar_file",
     "voice_id",
+    "voice_provider",
 )
 
 #: 字段中文名（用于组装错误消息）
@@ -92,6 +100,7 @@ _FIELD_LABELS = {
     "accent_color": "强调色",
     "avatar_file": "头像文件名",
     "voice_id": "克隆声纹 id",
+    "voice_provider": "声纹服务商",
 }
 
 
@@ -331,6 +340,10 @@ class IPProfile:
     accent_color: str = DEFAULT_ACCENT_COLOR
     avatar_file: str | None = None
     voice_id: str | None = None
+    #: 实际克隆成功并产出 ``voice_id`` 的 Provider 名（``fish_audio`` / ``minimax``
+    #: / ``elevenlabs`` / ``local``）。前端据此判断「档案是否真的有可用克隆声纹」，
+    #: 缺失时按「未克隆」处理，绝不当成 Edge-TTS 回退。
+    voice_provider: str | None = None
     created_at: str = field(default_factory=_now_iso)
     updated_at: str = field(default_factory=_now_iso)
 
@@ -393,6 +406,26 @@ class IPProfile:
             elif len(self.voice_id) > MAX_MEDIUM_TEXT_LENGTH:
                 errors["voice_id"] = "克隆声纹 id 过长"
 
+        # voice_provider：可为 None，否则必须是支持克隆的白名单 Provider。
+        # 特别拒绝 edge_tts —— 它是系统音色回退，不能冒充「已克隆的声纹」。
+        if self.voice_provider is not None:
+            if not isinstance(self.voice_provider, str) or not self.voice_provider.strip():
+                errors["voice_provider"] = "声纹服务商非法：应为 Provider 名或 null"
+            else:
+                normalized = self.voice_provider.strip().lower()
+                if normalized not in VOICE_PROVIDERS:
+                    supported = " / ".join(VOICE_PROVIDERS)
+                    detail = ""
+                    if normalized == "edge_tts":
+                        detail = (
+                            "；edge_tts 是系统音色回退，不能克隆声纹，"
+                            "不允许记为已克隆的声纹服务商"
+                        )
+                    errors["voice_provider"] = (
+                        f"声纹服务商非法：{self.voice_provider!r}，"
+                        f"可用取值：{supported}{detail}"
+                    )
+
         if errors:
             raise ProfileValidationError(errors)
 
@@ -409,6 +442,7 @@ class IPProfile:
             "accent_color": self.accent_color,
             "avatar_file": self.avatar_file,
             "voice_id": self.voice_id,
+            "voice_provider": self.voice_provider,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -444,6 +478,7 @@ class IPProfile:
             accent_color=_resolve_accent_color(data),
             avatar_file=_nullable("avatar_file"),
             voice_id=_nullable("voice_id"),
+            voice_provider=_nullable("voice_provider"),
             created_at=created,
             updated_at=updated,
         )

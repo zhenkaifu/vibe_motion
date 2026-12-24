@@ -854,7 +854,24 @@ def _run_voice_clone_job(
                 code=PROVIDER_ERROR,
             )
         _append_job_log(job_id, "save", 80, f"克隆成功，正在写入档案（voice_id={voice_id}）…")
-        ip_profile_store.update_profile(profile_id, {"voice_id": voice_id})
+        # 同时写回「实际克隆成功的 Provider」：前端提交门禁据它判断档案是否有可用
+        # 克隆声纹。此前只写 voice_id，导致前端永远认定「未克隆」并把提交全部拦死。
+        # 记录前再过一次 ip_profile 的白名单（含 edge_tts 拒绝），避免把无法克隆的
+        # Provider 记成已克隆声纹 —— 那正是「静默回退系统音色」的入口。
+        recorded_provider: str | None = (
+            provider_name if provider_name in ip_profile_store.VOICE_PROVIDERS else None
+        )
+        if recorded_provider is None:
+            _append_job_log(
+                job_id,
+                "save",
+                82,
+                f"Provider {provider_name} 不在可克隆白名单内，已跳过 provider 记录",
+            )
+        update_payload: dict[str, Any] = {"voice_id": voice_id}
+        if recorded_provider is not None:
+            update_payload["voice_provider"] = recorded_provider
+        ip_profile_store.update_profile(profile_id, update_payload)
         _update_job(
             job_id,
             status="completed",
