@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
-"""AI 逐镜程序化动画代码生成器（Vibecoding Scene Compiler v2）：
-- 单镜独立聚焦创作 + 多线程并发，彻底告别多代码块截断与整批连坐丢弃；
-- 按主题世界观自动隔离古典/自然与现代科技道具，不同内容画出截然不同的专属画面；
-- 一次 tsc 全量审计 + 按报错行号精准定位单镜并行自修复，追求 100% 镜头通过率！
+"""VibeMotion 结构化视觉载荷生成器（替代旧版裸 SVG / 药丸标签拼代码方案）。
+
+设计原则（对应蓝图 SPEC 反简陋红线）：
+1. 不再让大模型盲写 SVG 坐标或拼接药丸标签，而是产出与 8 套电影级构图原型
+   （``ARCHETYPES``）强类型对齐的结构化 ``visualPayload`` JSON；
+2. 每套原型有明确的必填字段、字数/卡片密度上限与留白预算，由
+   ``normalize_visual_payload`` + ``validate_visual_payload`` 双重把关；
+3. 仅 ``visual_metaphor`` 原型开放受控意象槽（``mediaBackdrop`` 安全底图路径 +
+   ``motif`` 几何光影母题枚举），其余原型一律不允许携带 ``mediaBackdrop``；
+4. 无 API Key 或模型输出不合格时使用确定性的本地语义提炼器生成结构化载荷，
+   绝不回退成粗糙简笔画或空白画面。
 """
 from __future__ import annotations
 
@@ -11,15 +18,56 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 from typing import Any, Callable
 
-try:
-    from .generate import REMOTION_DIR, ROOT, clean_text, load_env
-except ImportError:
-    from generate import REMOTION_DIR, ROOT, clean_text, load_env
+ProgressCb = Callable[[str], None]
 
-GENERATED_TSX_PATH = REMOTION_DIR / "src" / "director" / "GeneratedScenes.tsx"
+ARCHETYPES: tuple[str, ...] = (
+    "kinetic_hero",
+    "split_compare",
+    "metric_spotlight",
+    "bento_showcase",
+    "timeline_flow",
+    "quote_cinema",
+    "isometric_diagram",
+    "visual_metaphor",
+)
+
+ARCHETYPE_LABELS: dict[str, str] = {
+    "kinetic_hero": "动态大字冲击",
+    "split_compare": "杂志双栏对照",
+    "metric_spotlight": "大数数据聚焦",
+    "bento_showcase": "Bento 信息矩阵",
+    "timeline_flow": "过程时间线推演",
+    "quote_cinema": "电影引语",
+    "isometric_diagram": "2.5D 等轴测图解",
+    "visual_metaphor": "精工意象画布",
+}
+
+MOTIF_KINDS: tuple[str, ...] = ("orbit", "wave", "prism", "horizon", "monolith", "bloom")
+
+# 密度预算：中文按 1 字重、英文按 0.5 字重计，确保画面留白率 ≥30%。
+MAX_HEADLINE_WEIGHT = 24.0
+MAX_KICKER_CHARS = 24
+MAX_EMPHASIS_COUNT = 4
+MAX_EMPHASIS_CHARS = 8
+MAX_CARDS = 4
+MIN_CARDS = 2
+MAX_CARD_TITLE_CHARS = 14
+MAX_CARD_DETAIL_CHARS = 30
+MAX_STEP_ITEMS = 4
+MAX_STEP_LABEL_CHARS = 14
+MAX_STEP_DETAIL_CHARS = 26
+MAX_QUOTE_WEIGHT = 42.0
+MAX_COMPARE_POINTS = 3
+MAX_POINT_CHARS = 16
+MAX_TOTAL_CARD_WEIGHT = 110.0
+
+_PUNCT_SPLIT = re.compile(r"[。！？!?；;，,：:\n]+")
+_TRAIL_PUNCT = "。．，,、；;：:—–－-…·~～！？!?"
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+GENERATED_TSX_PATH = Path(__file__).resolve().parents[1] / "remotion" / "src" / "director" / "GeneratedScenes.tsx"
 DEFAULT_EMPTY_TSX = """import React from 'react';
 import type {VisualTheme} from './themes';
 
@@ -33,207 +81,523 @@ export type ShotAnimProps = {
 export const GENERATED_SCENES: Record<string, React.FC<ShotAnimProps>> = {};
 """
 
-FORBIDDEN_PATTERNS = (
-    r"\beval\s*\(",
-    r"\bnew\s+Function\b",
-    r"\bwindow\b",
-    r"\bdocument\b",
-    r"\bfetch\s*\(",
-    r"\bXMLHttpRequest\b",
-    r"\bprocess\b",
-    r"\brequire\s*\(",
-    r"\bimport\s*\(",
-    r"\bchild_process\b",
-    r"dangerouslySetInnerHTML",
-    r"<script\b",
-    r"<iframe\b",
-    r"<foreignObject\b",
-    r"localStorage",
-    r"sessionStorage",
-)
 
-ALL_VISUAL_PROPS = [
-    "AbyssWhirlpool",
-    "BalanceScale",
-    "BellAlert",
-    "BrainNodes",
-    "BridgeArc",
-    "ClockFace",
-    "ConceptPill",
-    "FlowArrow",
-    "GearUnit",
-    "HeartIcon",
-    "Hourglass",
-    "LanternGlow",
-    "LightBulb",
-    "LockShield",
-    "MagnifierLens",
-    "MountainMist",
-    "NeuronSynapse",
-    "OpenBook",
-    "OrbitAtom",
-    "PersonViewer",
-    "PhoneFeed",
-    "RadarDish",
-    "RocketShip",
-    "ServerStack",
-    "StatTile",
-    "SunHalo",
-    "TangledThread",
-    "ToggleSwitch",
-    "TreeRoots",
-    "TrendChart",
-    "VesselCup",
-    "WaterRipple",
-]
-
-ProgressCb = Callable[[str], None]
+def reset_generated_scenes() -> None:
+    """清空旧的逐镜 SVG 代码表（新版镜头由 8 套原型组件统一渲染）。"""
+    GENERATED_TSX_PATH.write_text(DEFAULT_EMPTY_TSX, encoding="utf-8")
 
 
-def _safe_comp_name(shot_id: str, index: int) -> str:
-    clean = re.sub(r"[^A-Za-z0-9]", "_", shot_id)
-    return f"ShotAnim_{index:02d}_{clean}"
+def text_weight(text: str) -> float:
+    """计算视觉字重：中日韩字符按 1.0，其余按 0.5。"""
+    s = str(text or "")
+    cjk = len(_CJK_RE.findall(s))
+    other = sum(1 for ch in s if not ch.isspace()) - cjk
+    return cjk + other * 0.5
 
 
-def _extract_all_code_blocks(raw: str) -> str:
-    """提取所有 Markdown 代码块并拼接；即使缺少结尾换行或反引号也能彻底剥离围栏。"""
-    text = raw.strip()
-    blocks = re.findall(r"```[a-zA-Z]*[ \t]*\r?\n([\s\S]*?)```", text)
-    if blocks:
-        return "\n\n".join(b.strip() for b in blocks if b.strip())
-    # 若存在未闭合的开头 ```tsx，直接去掉围栏行
-    cleaned = re.sub(r"^\s*```[a-zA-Z]*\s*$", "", text, flags=re.MULTILINE)
-    return cleaned.strip()
+def clean_segment(text: Any, max_chars: int) -> str:
+    s = re.sub(r"\s+", " ", str(text or "")).strip().strip(_TRAIL_PUNCT)
+    if len(s) > max_chars:
+        s = s[: max(1, max_chars - 1)].rstrip(_TRAIL_PUNCT) + "…"
+    return s
 
 
-def _is_safe_tsx(code: str) -> tuple[bool, str]:
-    for pat in FORBIDDEN_PATTERNS:
-        if re.search(pat, code):
-            return False, f"检测到不安全代码模式：{pat}"
-    if re.search(r"^\s*import\s+", code, flags=re.MULTILINE):
-        return False, "片段中不应包含 import 语句"
-    if re.search(r"^\s*export\s+default\b", code, flags=re.MULTILINE):
-        return False, "片段中不应包含 export default"
-    return True, ""
-
-
-def _sanitize_component_code(raw: str) -> str:
-    cleaned = _extract_all_code_blocks(raw)
-    lines: list[str] = []
-    for line in cleaned.splitlines():
-        if re.match(r"^\s*```", line):
-            continue
-        if re.match(r"^\s*import\s+.*from\s+['\"].*['\"];?\s*$", line):
-            continue
-        if re.match(r"^\s*export\s+type\s+ShotAnimProps\b", line):
-            continue
-        if re.match(r"^\s*const\s+clamp\s*=", line):
-            continue
-        if re.match(r"^\s*const\s+easeOut\s*=", line):
-            continue
-        if re.match(r"^\s*export\s+const\s+GENERATED_SCENES\b", line):
+def truncate_weight(text: Any, max_weight: float) -> str:
+    """按视觉字重截断文案并去掉尾部标点，保证排版不挤爆。"""
+    raw = re.sub(r"\s+", " ", str(text or "")).strip()
+    out: list[str] = []
+    used = 0.0
+    truncated = False
+    for ch in raw:
+        w = 1.0 if _CJK_RE.match(ch) else 0.5
+        if not ch.isspace() and used + w > max_weight:
+            truncated = True
             break
-        lines.append(line)
-    out = "\n".join(lines).strip()
-    out = re.sub(r"^export\s+(const|function)\s+", r"\1 ", out, flags=re.MULTILINE)
+        out.append(ch)
+        used += w
+    result = "".join(out).strip().strip(_TRAIL_PUNCT)
+    if truncated and result and not result.endswith("…"):
+        result = result[:-1].rstrip(_TRAIL_PUNCT) + "…" if len(result) > 2 else result
+    return result
+
+
+def _split_phrases(text: str, max_items: int = 6) -> list[str]:
+    parts = [clean_segment(p, 30) for p in _PUNCT_SPLIT.split(str(text or ""))]
+    return [p for p in parts if p][:max_items]
+
+
+def _extract_numbers(text: str) -> tuple[float, str, int] | None:
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(%|％|倍|万|亿|秒|分钟|次|个|位|元|ms|s)?", str(text or ""))
+    if not m:
+        return None
+    num = float(m.group(1))
+    suffix = m.group(2) or ""
+    if suffix == "％":
+        suffix = "%"
+    decimals = len(m.group(1).split(".")[1]) if "." in m.group(1) else 0
+    return num, suffix, decimals
+
+
+def _guess_motif(text: str, seed_index: int = 0) -> str:
+    rules = (
+        (("星", "宇宙", "引力", "轨道", "循环", "系统", "生态"), "orbit"),
+        (("水", "波", "流", "情绪", "心", "潮"), "wave"),
+        (("棱镜", "光", "折射", "分解", "聚焦", "色"), "prism"),
+        (("山", "地平线", "边界", "远方", "未来", "格局"), "horizon"),
+        (("基石", "壁垒", "秩序", "结构", "稳定", "锚"), "monolith"),
+        (("生长", "绽放", "种子", "爆发", "灵感", "花"), "bloom"),
+    )
+    for keys, kind in rules:
+        if any(k in text for k in keys):
+            return kind
+    return MOTIF_KINDS[seed_index % len(MOTIF_KINDS)]
+
+
+def select_shot_archetype(
+    text: str,
+    scene_type: str = "hero",
+    shot_index: int = 0,
+    prev_archetype: str | None = None,
+    *,
+    is_opening: bool = False,
+    is_summary: bool = False,
+) -> str:
+    """结合语义信号挑选原型，并严格保证不与上一镜 archetype 重复。"""
+    source = str(text or "")
+    lower = source.lower()
+    candidates: list[str] = []
+
+    if is_opening:
+        candidates.append("kinetic_hero")
+    if _extract_numbers(source) and re.search(r"\d+\s*(%|％|倍|万|亿)|增长|提升|降低|达到|只有", source):
+        candidates.append("metric_spotlight")
+    if scene_type == "compare" or re.search(r"对比|区别|不同|相反|一边|另一边| versus |vs\.?|不是.{1,10}而是", lower):
+        candidates.append("split_compare")
+    if scene_type == "flow" or re.search(r"第一|首先|第一步|然后|接着|最后|流程|步骤|阶段", source):
+        candidates.append("timeline_flow")
+    if re.search(r"[:：]|「.+」|“.+”|所说|名言|告诉", source) and len(source) <= 64:
+        candidates.append("quote_cinema")
+    if re.search(r"架构|层级|底层|模型|网络|层|拓扑|模块|系统", source):
+        candidates.append("isometric_diagram")
+    if is_summary or re.search(r"总结|记住|核心|关键|所以|因此|答案", source):
+        candidates.extend(["bento_showcase", "kinetic_hero"])
+    if re.search(r"故事|像|如同|想象|比喻|道|河流|山|光|镜子", source):
+        candidates.append("visual_metaphor")
+
+    # 语义无强信号时按 8 原型黄金轮换表补齐，保证相邻构图多样性
+    rotation_order = [
+        "kinetic_hero",
+        "bento_showcase",
+        "split_compare",
+        "metric_spotlight",
+        "timeline_flow",
+        "isometric_diagram",
+        "quote_cinema",
+        "visual_metaphor",
+    ]
+    start = shot_index % len(rotation_order)
+    candidates.extend(rotation_order[start:] + rotation_order[:start])
+    candidates.append("kinetic_hero")
+
+    for cand in candidates:
+        if cand in ARCHETYPES and cand != prev_archetype:
+            return cand
+    return "kinetic_hero" if prev_archetype != "kinetic_hero" else "split_compare"
+
+
+def _is_safe_backdrop(value: Any) -> bool:
+    if value is None:
+        return True
+    if not isinstance(value, str) or not value.strip():
+        return value is None or value == ""
+    v = value.strip()
+    if ".." in v or "\\" in v or v.startswith("file:") or v.lower().startswith(("javascript:", "data:")):
+        return False
+    return True
+
+
+def validate_visual_payload(payload: Any, archetype: str | None = None) -> list[str]:
+    """校验 visualPayload 的结构、密度预算与原型专属约束；返回错误列表（空为通过）。"""
+    errors: list[str] = []
+    if not isinstance(payload, dict):
+        return ["visualPayload 必须是对象"]
+    kind = archetype or str(payload.get("archetype") or "")
+    if kind not in ARCHETYPES:
+        errors.append(f"未知 archetype：{kind!r}")
+
+    if "ConceptPill" in payload or "conceptPills" in payload or "pills" in payload:
+        errors.append("禁止包含 ConceptPill / 药丸标签字段")
+
+    serialized = json.dumps(payload, ensure_ascii=False)
+    if "<svg" in serialized.lower() or "<path" in serialized.lower() or "d=" in payload.get("svgPath", ""):
+        errors.append("禁止裸 SVG 代码回退")
+
+    kicker = payload.get("kicker", "")
+    if not isinstance(kicker, str) or len(kicker) > MAX_KICKER_CHARS:
+        errors.append("kicker 类型或长度不合规")
+
+    headline = payload.get("headline", "")
+    if not isinstance(headline, str):
+        errors.append("headline 必须是字符串")
+    elif text_weight(headline) > MAX_HEADLINE_WEIGHT + 2.0:
+        errors.append(f"headline 字重 {text_weight(headline):.1f} 超出密度预算 {MAX_HEADLINE_WEIGHT}")
+
+    emphasis = payload.get("emphasisWords", [])
+    if not isinstance(emphasis, list) or len(emphasis) > MAX_EMPHASIS_COUNT:
+        errors.append("emphasisWords 必须是长度 ≤4 的数组")
+    elif any(not isinstance(w, str) or len(w) > MAX_EMPHASIS_CHARS for w in emphasis):
+        errors.append("emphasisWords 单词超长或类型错误")
+
+    cards = payload.get("cards", [])
+    if not isinstance(cards, list) or len(cards) > MAX_CARDS:
+        errors.append("cards 必须是不超过 4 项的数组")
+    else:
+        total_card_w = 0.0
+        for c in cards:
+            if not isinstance(c, dict) or not str(c.get("title", "")).strip():
+                errors.append("cards 中每项都必须有非空 title")
+                continue
+            if len(str(c.get("title", ""))) > MAX_CARD_TITLE_CHARS + 2 or len(str(c.get("detail", ""))) > MAX_CARD_DETAIL_CHARS + 2:
+                errors.append("卡片标题或详情超出字数预算")
+            total_card_w += text_weight(c.get("title", "")) + text_weight(c.get("detail", ""))
+        if total_card_w > MAX_TOTAL_CARD_WEIGHT:
+            errors.append(f"卡片总字重 {total_card_w:.0f} 超出留白预算 {MAX_TOTAL_CARD_WEIGHT:.0f}")
+
+    steps = payload.get("steps", [])
+    if not isinstance(steps, list) or len(steps) > MAX_STEP_ITEMS:
+        errors.append("steps 必须是不超过 4 项的数组")
+
+    metric = payload.get("metric")
+    if metric is not None and (not isinstance(metric, dict) or not isinstance(metric.get("value"), (int, float)) or isinstance(metric.get("value"), bool)):
+        errors.append("metric 结构非法：需要数值 value")
+
+    for side in ("compareLeft", "compareRight"):
+        col = payload.get(side)
+        if col is not None and (not isinstance(col, dict) or not isinstance(col.get("points", []), list) or len(col.get("points", [])) > MAX_COMPARE_POINTS):
+            errors.append(f"{side} 结构非法")
+
+    quote = payload.get("quote")
+    if quote is not None and (not isinstance(quote, dict) or not isinstance(quote.get("text", ""), str)):
+        errors.append("quote 结构非法")
+
+    backdrop = payload.get("mediaBackdrop")
+    if backdrop not in (None, ""):
+        if kind != "visual_metaphor":
+            errors.append("只有 visual_metaphor 原型允许挂载 mediaBackdrop 底图槽")
+        if not _is_safe_backdrop(backdrop):
+            errors.append("mediaBackdrop 路径不安全")
+
+    # 各原型必填内容非空（杜绝空白屏）
+    if kind in {"kinetic_hero", "visual_metaphor", "bento_showcase", "metric_spotlight"} and not str(headline or "").strip():
+        errors.append(f"{kind} 必须提供非空 headline")
+    if kind == "split_compare":
+        for side in ("compareLeft", "compareRight"):
+            col = payload.get(side) or {}
+            if not isinstance(col, dict) or not str(col.get("title", "")).strip():
+                errors.append(f"split_compare 缺少非空 {side}.title")
+    elif kind == "metric_spotlight" and not isinstance(metric, dict):
+        errors.append("metric_spotlight 必须提供 metric 对象")
+    elif kind == "bento_showcase" and len(cards or []) < MIN_CARDS:
+        errors.append(f"bento_showcase 至少需要 {MIN_CARDS} 张卡片")
+    elif kind in {"timeline_flow", "isometric_diagram"} and len(steps or []) < 2:
+        errors.append(f"{kind} 至少需要 2 个 steps 节点")
+    elif kind == "quote_cinema" and (not isinstance(quote, dict) or not str(quote.get("text", "")).strip()):
+        errors.append("quote_cinema 必须提供非空 quote.text")
+    return errors
+
+
+def normalize_visual_payload(
+    raw: Any,
+    archetype: str,
+    *,
+    fallback_text: str = "",
+    fallback_title: str = "",
+    chinese: bool = True,
+    seed_index: int = 0,
+) -> dict[str, Any]:
+    """把任意 LLM 输出或旧字段清洗成通过密度护栏的强类型 visualPayload。"""
+    kind = archetype if archetype in ARCHETYPES else "kinetic_hero"
+    base_out = _base_payload_skeleton(kind, fallback_text or fallback_title or "核心观点", fallback_title, chinese, seed_index)
+    src = raw if isinstance(raw, dict) else {}
+    if any(k in src for k in ("ConceptPill", "conceptPills", "pills")):
+        # 丢弃药丸字段，不把其内容扩散进新契约
+        src = {k: v for k, v in src.items() if k not in {"ConceptPill", "conceptPills", "pills"}}
+
+    kicker = clean_segment(src.get("kicker"), MAX_KICKER_CHARS) or base_out["kicker"]
+    headline = truncate_weight(src.get("headline") or base_out["headline"], MAX_HEADLINE_WEIGHT) or base_out["headline"]
+
+    raw_em = src.get("emphasisWords")
+    emphasis: list[str] = []
+    if isinstance(raw_em, list):
+        for w in raw_em:
+            cw = clean_segment(w, MAX_EMPHASIS_CHARS)
+            if cw and cw not in emphasis:
+                emphasis.append(cw)
+            if len(emphasis) >= MAX_EMPHASIS_COUNT:
+                break
+    if not emphasis:
+        emphasis = list(base_out["emphasisWords"])
+
+    cards: list[dict[str, str]] = []
+    if isinstance(src.get("cards"), list):
+        for c in src["cards"][:MAX_CARDS]:
+            if isinstance(c, dict):
+                t = clean_segment(c.get("title"), MAX_CARD_TITLE_CHARS)
+                d = clean_segment(c.get("detail") or c.get("value") or "", MAX_CARD_DETAIL_CHARS)
+                tag = clean_segment(c.get("tag"), 8)
+            elif isinstance(c, str):
+                t, d, tag = clean_segment(c, MAX_CARD_TITLE_CHARS), "", ""
+            else:
+                continue
+            if t:
+                cards.append({"title": t, "detail": d, "tag": tag})
+    for fb_c in base_out["cards"]:
+        if len(cards) >= MIN_CARDS:
+            break
+        cards.append(dict(fb_c))
+    while len(cards) > MAX_CARDS:
+        cards.pop()
+    # 超总字重预算时逐步精简 detail
+    while sum(text_weight(c["title"]) + text_weight(c["detail"]) for c in cards) > MAX_TOTAL_CARD_WEIGHT and cards:
+        longest = max(cards, key=lambda c: len(c["detail"]))
+        if not longest["detail"]:
+            break
+        longest["detail"] = clean_segment(longest["detail"][: max(0, len(longest["detail"]) // 2)], MAX_CARD_DETAIL_CHARS)
+        if all(len(c["detail"]) <= 2 for c in cards):
+            break
+
+    steps: list[dict[str, str]] = []
+    if isinstance(src.get("steps"), list):
+        for st in src["steps"][:MAX_STEP_ITEMS]:
+            if isinstance(st, dict):
+                lbl = clean_segment(st.get("label") or st.get("title"), MAX_STEP_LABEL_CHARS)
+                det = clean_segment(st.get("detail") or "", MAX_STEP_DETAIL_CHARS)
+            else:
+                lbl, det = clean_segment(st, MAX_STEP_LABEL_CHARS), ""
+            if lbl:
+                steps.append({"label": lbl, "detail": det})
+    for fb_s in base_out["steps"]:
+        if len(steps) >= 3:
+            break
+        if fb_s not in steps:
+            steps.append(dict(fb_s))
+    steps = steps[:MAX_STEP_ITEMS]
+
+    def _norm_col(raw_col: Any, fb_col: dict[str, Any]) -> dict[str, Any]:
+        col = raw_col if isinstance(raw_col, dict) else {}
+        pts = []
+        if isinstance(col.get("points"), list):
+            for p in col["points"][:MAX_COMPARE_POINTS]:
+                cp = clean_segment(p, MAX_POINT_CHARS)
+                if cp:
+                    pts.append(cp)
+        if not pts:
+            pts = list(fb_col["points"])
+        return {
+            "title": clean_segment(col.get("title"), MAX_CARD_TITLE_CHARS) or fb_col["title"],
+            "points": pts[:MAX_COMPARE_POINTS],
+        }
+
+    compare_left = _norm_col(src.get("compareLeft"), base_out["compareLeft"])
+    compare_right = _norm_col(src.get("compareRight"), base_out["compareRight"])
+
+    raw_metric = src.get("metric")
+    metric: dict[str, Any] = dict(base_out["metric"])
+    if isinstance(raw_metric, dict) and isinstance(raw_metric.get("value"), (int, float)) and not isinstance(raw_metric.get("value"), bool):
+        metric = {
+            "value": raw_metric["value"],
+            "prefix": clean_segment(raw_metric.get("prefix"), 4),
+            "suffix": clean_segment(raw_metric.get("suffix"), 8),
+            "decimals": max(0, min(3, int(raw_metric.get("decimals") or 0))),
+            "label": clean_segment(raw_metric.get("label"), 18) or metric["label"],
+            "trend": clean_segment(raw_metric.get("trend"), 16),
+        }
+
+    raw_quote = src.get("quote")
+    quote_text = ""
+    quote_author = ""
+    if isinstance(raw_quote, dict):
+        quote_text = clean_segment(raw_quote.get("text"), 44)
+        quote_author = clean_segment(raw_quote.get("author") or raw_quote.get("source"), 20)
+    elif isinstance(raw_quote, str):
+        quote_text = clean_segment(raw_quote, 44)
+    quote = {
+        "text": truncate_weight(quote_text, MAX_QUOTE_WEIGHT) or base_out["quote"]["text"],
+        "author": quote_author or base_out["quote"]["author"],
+    }
+
+    motif = str(src.get("motif") or "").strip()
+    if motif not in MOTIF_KINDS:
+        motif = base_out["motif"] or MOTIF_KINDS[seed_index % len(MOTIF_KINDS)]
+    media = src.get("mediaBackdrop") if _is_safe_backdrop(src.get("mediaBackdrop")) else None
+    if not media:
+        media = None
+
+    out: dict[str, Any] = {
+        "kicker": kicker,
+        "headline": headline,
+        "emphasisWords": emphasis,
+        "cards": cards,
+        "metric": metric,
+        "steps": steps,
+        "compareLeft": compare_left,
+        "compareRight": compare_right,
+        "quote": quote,
+        "mediaBackdrop": media if kind == "visual_metaphor" else None,
+        "motif": motif if kind == "visual_metaphor" else "",
+    }
     return out
 
 
-def _build_system_prompt(domain: str, skill_craft: str) -> str:
-    if domain == "humanities":
-        world_rule = (
-            "【题材世界观铁律：本视频是人文/哲学/古典/历史题材！】\n"
-            "- **绝对禁止**使用 PhoneFeed、ServerStack、RadarDish、ToggleSwitch、BellAlert、GearUnit 等现代电子科技道具！\n"
-            "- 优先使用古典与自然意象道具：`VesselCup`（虚空器皿）、`AbyssWhirlpool`（深渊万物本源）、`WaterRipple`（澄澈水波）、"
-            "`MountainMist`（水墨层峦云雾）、`SunHalo`（和光同尘柔和日光）、`TangledThread`（纷乱丝线渐次理顺）、`TreeRoots`（生命树与深根）、"
-            "`LanternGlow`（古典灯笼）、`BridgeArc`（石拱桥）、`OpenBook`（书卷）、`PersonViewer`（人物剪影）、`Hourglass`、`BalanceScale`，"
-            "并积极结合原创古典 SVG 图形（如刀锋磨钝、舟行江面、古亭、圆月、水墨笔触、竹影、棋盘等）来具象演绎这一句哲学/历史意境！"
-        )
-    elif domain in {"math", "science"}:
-        world_rule = (
-            "【题材世界观：本视频是数理/科学题材！】\n"
-            "- 优先使用：`OrbitAtom`（原子/行星轨道）、`TrendChart`（曲线图）、`BalanceScale`（天平）、`ClockFace`、`Hourglass`、"
-            "`GearUnit`、`LightBulb`、`MagnifierLens`、`RocketShip`、`BrainNodes`、`NeuronSynapse`、`WaterRipple`、`TreeRoots`，"
-            "并结合几何坐标系、波形曲线、矢量箭头的原创 SVG 动画！"
-        )
+def _base_payload_skeleton(kind: str, text: str, title: str, chinese: bool, seed_index: int) -> dict[str, Any]:
+    """不经递归的基础骨架构造（供 fallback 与 normalize 共用）。"""
+    phrases = _split_phrases(text)
+    clean_title = clean_segment(title, 18) or clean_segment(phrases[0] if phrases else text, 14) or "核心洞察"
+    primary_phrase = clean_segment(phrases[0] if phrases else clean_title, 26) or clean_title
+    secondary_phrase = clean_segment(phrases[1] if len(phrases) > 1 else primary_phrase, 24)
+    raw_kw = [p for p in phrases if 2 <= len(p) <= MAX_EMPHASIS_CHARS]
+    kw_list = [clean_segment(p, MAX_EMPHASIS_CHARS) for p in raw_kw[:MAX_EMPHASIS_COUNT]] or [clean_title[:6] or "核心"]
+
+    card_source = phrases[1:5] if len(phrases) > 2 else []
+    for i in range(len(card_source), MIN_CARDS):
+        card_source.append(f"{kw_list[i % len(kw_list)]} · 解析" if chinese else f"Facet {i + 1}")
+    cards = [
+        {
+            "title": clean_segment(item, MAX_CARD_TITLE_CHARS),
+            "detail": clean_segment(phrases[min(idx + 1, max(0, len(phrases) - 1))] if phrases else item, MAX_CARD_DETAIL_CHARS),
+            "tag": f"0{idx + 1}",
+        }
+        for idx, item in enumerate(card_source[:MAX_CARDS])
+    ]
+
+    step_labels = [clean_segment(p, MAX_STEP_LABEL_CHARS) for p in phrases[:MAX_STEP_ITEMS]]
+    for prefix in ("洞察", "拆解", "验证", "沉淀"):
+        if len(step_labels) >= 3:
+            break
+        cand = clean_segment(f"{prefix}·{clean_title}"[:MAX_STEP_LABEL_CHARS], MAX_STEP_LABEL_CHARS)
+        if cand not in step_labels:
+            step_labels.append(cand)
+    steps = [{"label": lbl, "detail": clean_segment(lbl, MAX_STEP_DETAIL_CHARS)} for lbl in step_labels[:MAX_STEP_ITEMS]]
+
+    num_hit = _extract_numbers(text)
+    if num_hit is not None:
+        val, suffix, decimals = num_hit
+        metric = {"value": val, "prefix": "", "suffix": suffix, "decimals": decimals, "label": clean_segment(primary_phrase, 18), "trend": "核心指标" if chinese else "KEY METRIC"}
     else:
-        world_rule = (
-            "【题材世界观：按台词真实语境选择匹配道具！】\n"
-            "- 科技/互联网/心理类可用：`PhoneFeed`、`BrainNodes`、`NeuronSynapse`、`RadarDish`、`ServerStack`、`HeartIcon`、`BellAlert`、`ToggleSwitch`、`GearUnit`、`LockShield`、`MagnifierLens`、`ClockFace`、`Hourglass`；\n"
-            "- 自然/人文/通用比喻可用：`VesselCup`、`AbyssWhirlpool`、`WaterRipple`、`MountainMist`、`SunHalo`、`TangledThread`、`TreeRoots`、`LanternGlow`、`BridgeArc`、`OpenBook`、`PersonViewer`、`BalanceScale`、`TrendChart`、`RocketShip`、`LightBulb`、`OrbitAtom`。"
-        )
+        metric = {"value": 3 if chinese else 2, "prefix": "", "suffix": "个关键维度" if chinese else "x", "decimals": 0, "label": clean_segment(clean_title, 18), "trend": "核心聚焦" if chinese else "FOCUS"}
 
-    skill_note = f"\n【额外视觉技法要求】{skill_craft[:260]}" if skill_craft else ""
+    halves = re.split(r"(?:而|但|相比| versus | vs\.? )", str(text or ""), maxsplit=1, flags=re.IGNORECASE)
+    left_src = clean_segment(halves[0], 14) or kw_list[0]
+    right_src = clean_segment(halves[1] if len(halves) > 1 else secondary_phrase, 14) or (kw_list[-1] if kw_list else primary_phrase)
+    compare_left = {"title": left_src or "A 面", "points": [clean_segment(p, MAX_POINT_CHARS) for p in phrases[:2]] or [clean_segment(left_src, MAX_POINT_CHARS)]}
+    compare_right = {"title": right_src or "B 面", "points": [clean_segment(p, MAX_POINT_CHARS) for p in (phrases[-2:] or [secondary_phrase])] or [clean_segment(right_src, MAX_POINT_CHARS)]}
 
-    return f"""你是顶级的 Remotion 科普与人文动画导演（水准对标 Kurzgesagt / Vox / B 站 AI 视频大赏）。
-你需要为【单个镜头】编写 1 个专属的 React + SVG 逐帧动画组件，用**直观具象、审美高级、紧扣本句台词**的动态画面把这句话演出来！
+    quote_text = truncate_weight(clean_segment(text or primary_phrase, 44), MAX_QUOTE_WEIGHT) or clean_title
+    headline = truncate_weight(primary_phrase if len(phrases) <= 1 else f"{clean_title[:8]}·{primary_phrase}", MAX_HEADLINE_WEIGHT) or clean_title
 
-{world_rule}
-
-【已导入的标准动画道具签名（画布 viewBox="0 0 1200 540"，安全区 x:110..1090, y:70..470）】
-全部道具支持 `x, y, scale?, opacity?, theme`：
-- 古典/自然：`VesselCup(fill?, phase?)`、`AbyssWhirlpool(phase?)`、`WaterRipple(phase?)`、`MountainMist(phase?)`、`SunHalo(soften?, phase?)`、`TangledThread(untangle?, phase?)`、`TreeRoots(growth?)`、`LanternGlow(phase?)`、`BridgeArc(progress?)`、`OpenBook(pageLift?)`、`PersonViewer(facing?="right"|"left", glow?)`
-- 科技/数理：`PhoneFeed(scroll?, swipePhase?, idPrefix?)`、`BrainNodes(phase?)`、`NeuronSynapse(phase?)`、`ClockFace(angle?, shatter?)`、`Hourglass(progress?)`、`RadarDish(angle?)`、`ServerStack(phase?)`、`HeartIcon(filled?)`、`BellAlert(wobble?, muted?)`、`ToggleSwitch(on?, label?)`、`GearUnit(r?, rot?, teeth?, secondary?)`、`LightBulb(glow?)`、`LockShield(locked?)`、`MagnifierLens(rot?)`、`RocketShip(rot?, flame?)`、`BalanceScale(tiltDeg?, leftLabel?, rightLabel?)`、`TrendChart(progress?, label?)`、`OrbitAtom(phase?)`
-- 语义强绑定（必用！）：`FlowArrow(x1, y1, x2, y2, progress?, label?, curved?, theme)`、`ConceptPill(x, y, text, highlight?, theme)`、`StatTile(x, y, label, value, theme)`
-
-【画面质量与防错铁律】
-1. **一镜一画，高度具象**：围绕这一句台词的核心意象，设计独特的构图（可组合 1–3 个契合世界观的道具 + 原创 SVG 动画路径/粒子），并配 **1–3 个 `<ConceptPill text="2-5字核心词" />`** 与 **`<FlowArrow label="动词" />`**，让观众不听声音也能一眼看懂本镜含义！
-2. **构图变化防雷同**：严格避开 `previousShotHint` 中上一镜的道具和布局；大胆变换构图（大特写居中焦点、左右因果推进、上下镜像对照、斜向流动等）。
-3. **防重叠与清爽排版**：主视觉中心放在 `y=200..265`，底部 `<ConceptPill>` 统一放在 `y=455`；任意两个大道具中心间距 ≥ 260px，不要把 `<StatTile>` 与 `<ConceptPill>` 叠在同一坐标！
-4. **全程 30fps 丝滑无卡顿**：用 `interpolate(frame, [a, b], [0, 1], {{...clamp, easing: easeOut}})` 与连续柔和的 `Math.sin(frame * 0.05)`；禁止画满屏实心背景矩形，`<defs>` ID 必须以 `uniqueSvgPrefix` 开头，所有 `radialGradient` 100% 处 `stopOpacity={0}`。
-5. **严格 TypeScript 语法**：
-   - 不写任何 `import` 或 `export`；不调用任何 React hooks；所有 helper 变量写在组件函数体内部（防止多镜重名）。
-   - 组件精确签名：`const <componentName>: React.FC<ShotAnimProps> = ({{frame, duration, fps, theme}}) => {{ return (<g>...</g>); }};`
-   - 代码精炼控制在 50–85 行以内；直接输出纯 TSX 组件代码，严禁使用 ``` Markdown 代码围栏或任何解释文字。{skill_note}"""
+    return {
+        "kicker": clean_segment(title, MAX_KICKER_CHARS) or ("核心洞察" if chinese else "KEY INSIGHT"),
+        "headline": headline,
+        "emphasisWords": kw_list[:MAX_EMPHASIS_COUNT],
+        "cards": cards,
+        "metric": metric,
+        "steps": steps,
+        "compareLeft": compare_left,
+        "compareRight": compare_right,
+        "quote": {"text": quote_text, "author": clean_segment(title, 20) or ""},
+        "mediaBackdrop": None,
+        "motif": _guess_motif(text, seed_index) if kind == "visual_metaphor" else "",
+    }
 
 
-STRICT_REWRITE_NOTE = """
+def _build_fallback_clean(kind: str, text: str, title: str, keywords: list[str] | None, scene_type: str, chinese: bool, seed_index: int) -> dict[str, Any]:
+    fb = _base_payload_skeleton(kind, text or title or "核心观点", title, chinese, seed_index)
+    if keywords:
+        kw_clean = []
+        for k in keywords:
+            ck = clean_segment(k, MAX_EMPHASIS_CHARS)
+            if ck and ck not in kw_clean:
+                kw_clean.append(ck)
+            if len(kw_clean) >= MAX_EMPHASIS_COUNT:
+                break
+        if kw_clean:
+            fb["emphasisWords"] = kw_clean
+    if kind == "visual_metaphor":
+        fb["headline"] = truncate_weight(fb["headline"], MAX_HEADLINE_WEIGHT)
+    return normalize_visual_payload(fb, kind, fallback_text=text, fallback_title=title, chinese=chinese, seed_index=seed_index)
 
-【重写模式：上一版本编译失败，请用最稳妥的写法重写】
-- 只使用道具库组件 + 原生 <g>/<path>/<circle>/<ellipse>/<rect>/<line>/<text>/<defs>/<radialGradient>/<linearGradient>/<stop>；
-- 所有属性值都用显式 number 或 string，不要传 boolean 给数值参数；不要用可选链/泛型/类型断言；
-- map 回调参数写成 (v: number, i: number)；组件控制在 60 行内。"""
 
-
-def _request_single_shot(
-    item: dict[str, Any],
+def build_fallback_visual_payload(
+    archetype: str,
+    text: str,
     *,
-    system_prompt: str,
+    title: str = "",
+    keywords: list[str] | None = None,
+    scene_type: str = "hero",
+    seed_index: int = 0,
+    chinese: bool = True,
+) -> dict[str, Any]:
+    return _build_fallback_clean(
+        archetype if archetype in ARCHETYPES else "kinetic_hero",
+        text,
+        title,
+        keywords,
+        scene_type,
+        chinese,
+        seed_index,
+    )
+
+
+def _build_payload_system_prompt() -> str:
+    return """你是顶级杂志/电影视觉设计师（审美对标 Vox、Apple Keynote、Linear 发布片）。
+请根据给定镜头的旁白与场景信息，输出【严格 JSON】视觉排版参数（不要输出任何代码、SVG、HTML、JSX 或 Markdown 代码块）。
+
+JSON 字段契约（全部使用简体中文短语，宁缺毋滥，严禁文字墙）：
+{
+  "kicker": "不超过 12 字的栏目眉标",
+  "headline": "不超过 20 字的主标题（核心观点凝练，非整句旁白照抄）",
+  "emphasisWords": ["1~4 个重点词，每个不超过 6 字"],
+  "cards": [{"title": "≤10字标题", "detail": "≤20字补充", "tag": "01"}],
+  "metric": {"value": 数字, "prefix": "", "suffix": "单位", "decimals": 0, "label": "≤14字指标说明", "trend": "≤10字趋势标签"},
+  "steps": [{"label": "≤10字步骤", "detail": "≤16字说明"}],
+  "compareLeft": {"title": "≤10字左侧概念", "points": ["≤12字要点", "≤12字要点"]},
+  "compareRight": {"title": "≤10字右侧概念", "points": ["≤12字要点", "≤12字要点"]},
+  "quote": {"text": "≤34字精炼引语", "author": "出处或署名（可空）"},
+  "mediaBackdrop": null,
+  "motif": "仅 visual_metaphor 可填：orbit|wave|prism|horizon|monolith|bloom 之一"
+}
+
+硬红线：
+1. 严禁输出药丸标签堆砌字段（ConceptPill/pills），严禁裸 SVG 路径或坐标；
+2. 字数必须克制，给画面留足 ≥30% 呼吸留白；内容必须紧扣本句旁白语义；
+3. cards 2~4 张、steps 3~4 步、compareLeft/Right 各 1~3 个要点；
+4. mediaBackdrop 一律填 null（底图由系统受控素材库绑定）；非 visual_metaphor 的 motif 填空字符串。
+只返回一个 JSON 对象。"""
+
+
+def _request_payload_json(
+    shot: dict[str, Any],
+    archetype: str,
+    *,
     video_title: str,
-    visual_style: str,
-    prev_text: str,
-    model: str = "deepseek-chat",
-    temperature: float = 0.72,
-    previous_errors: list[str] | None = None,
-) -> str:
-    load_env(ROOT / ".env")
+    domain: str,
+    model: str,
+) -> dict[str, Any]:
+    load_env = _load_env_helper()
+    load_env(_project_root() / ".env")
     api_key = os.environ.get("DEEPSEEK_API_KEY")
     if not api_key:
         raise RuntimeError("未设置 DEEPSEEK_API_KEY")
     from openai import OpenAI
 
-    user = json.dumps(
-        {
-            "videoTitle": video_title,
-            "visualStyle": visual_style,
-            "componentName": item["compName"],
-            "shotIndex": item["index"] + 1,
-            "sceneTitle": item["sceneTitle"],
-            "narrationSentence": item["text"],
-            "durationFrames": item["duration"],
-            "uniqueSvgPrefix": f"u{item['index']:02d}",
-            "previousShotSentence": prev_text,
-            "previousCompileErrors": (previous_errors or [])[:6],
-            "layoutHint": [
-                "大特写居中视觉焦点 + 周围流动粒子",
-                "左到右因果演变（主道具 → 箭头 → 结果）",
-                "双侧意象对照呼应",
-                "斜向生长/升腾动态构图",
-                "上下分层（上景意象 + 下景根基/倒影）",
-            ][item["index"] % 5],
-        },
-        ensure_ascii=False,
-    )
+    user = json.dumps({
+        "videoTitle": video_title,
+        "domain": domain,
+        "archetype": archetype,
+        "sceneTitle": shot.get("sceneTitle", ""),
+        "narrationSentence": shot.get("text", ""),
+        "durationFrames": shot.get("durationInFrames", 120),
+    }, ensure_ascii=False)
 
     client = OpenAI(
         api_key=api_key,
@@ -243,187 +607,141 @@ def _request_single_shot(
     )
     resp = client.chat.completions.create(
         model=model,
-        messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user}],
-        temperature=temperature,
-        max_tokens=4096,
+        messages=[{"role": "system", "content": _build_payload_system_prompt()}, {"role": "user", "content": user}],
+        temperature=0.45,
+        max_tokens=1800,
+        response_format={"type": "json_object"},
     )
-    code = _sanitize_component_code(resp.choices[0].message.content or "")
-    ok, reason = _is_safe_tsx(code)
-    if not ok:
-        raise ValueError(f"安全校验未通过：{reason}")
-    if not re.search(rf"\b(?:const|function)\s+{re.escape(item['compName'])}\b", code):
-        raise ValueError(f"未找到预期组件名 {item['compName']}")
-    if code.count("{") != code.count("}"):
-        raise ValueError("组件代码大括号不匹配（可能被截断）")
-    return code
+    content = resp.choices[0].message.content or "{}"
+    try:
+        data = json.loads(content)
+    except json.JSONDecodeError:
+        m = re.search(r"\{[\s\S]*\}", content)
+        data = json.loads(m.group(0)) if m else {}
+    if not isinstance(data, dict):
+        raise ValueError("模型返回的 visualPayload 不是 JSON 对象")
+    return data
 
 
-def _assemble_tsx_with_ranges(
-    ordered_items: list[tuple[str, str, str]],
-) -> tuple[str, list[tuple[int, int, str]]]:
-    """组装 GeneratedScenes.tsx，并返回每个 shotId 对应的 [startLine, endLine] 供精准错误定位。"""
-    imports_block = ",\n  ".join(ALL_VISUAL_PROPS)
-    header = f"""/* eslint-disable */
-import React from 'react';
-import {{Easing, interpolate, spring}} from 'remotion';
-import type {{VisualTheme}} from './themes';
-import {{
-  {imports_block},
-}} from './VisualProps';
-
-export type ShotAnimProps = {{
-  frame: number;
-  duration: number;
-  fps: number;
-  theme: VisualTheme;
-}};
-
-const clamp = {{extrapolateLeft: 'clamp', extrapolateRight: 'clamp'}} as const;
-const easeOut = Easing.out(Easing.cubic);
-"""
-    lines = header.splitlines()
-    ranges: list[tuple[int, int, str]] = []
-    mappings: list[tuple[str, str]] = []
-
-    for shot_id, comp_name, code in ordered_items:
-        lines.append("")
-        start_line = len(lines) + 1
-        code_lines = code.splitlines()
-        lines.extend(code_lines)
-        end_line = len(lines)
-        ranges.append((start_line, end_line, shot_id))
-        mappings.append((shot_id, comp_name))
-
-    entries = ",\n".join(f"  {json.dumps(sid)}: {cname}" for sid, cname in mappings)
-    lines.extend([
-        "",
-        "export const GENERATED_SCENES: Record<string, React.FC<ShotAnimProps>> = {",
-        entries,
-        "};",
-        "",
-    ])
-    return "\n".join(lines), ranges
+def _project_root() -> Path:
+    return Path(__file__).resolve().parents[1]
 
 
-def _run_remotion_typecheck() -> tuple[bool, str]:
-    res = subprocess.run(
-        ["npm", "run", "typecheck", "--prefix", str(REMOTION_DIR)],
-        capture_output=True,
-        text=True,
-        timeout=45,
-    )
-    if res.returncode == 0:
-        return True, ""
-    return False, (res.stdout + "\n" + res.stderr).strip()
+def _load_env_helper():
+    try:
+        from .generate import load_env
+    except ImportError:
+        try:
+            from generate import load_env  # type: ignore
+        except ImportError:
+            def load_env(_path: Path) -> None:
+                return None
+    return load_env
 
 
-def _map_tsc_errors_to_shots(
-    tsc_output: str,
-    ranges: list[tuple[int, int, str]],
-) -> dict[str, list[str]]:
-    """从 tsc 报错行号精确反查是哪几个单镜组件出了错。"""
-    shot_errors: dict[str, list[str]] = {}
-    for line in tsc_output.splitlines():
-        m = re.search(r"GeneratedScenes\.tsx\((\d+),\d+\):\s*(.+)", line)
-        if not m:
-            continue
-        err_line = int(m.group(1))
-        err_msg = m.group(2).strip()
-        for start_l, end_l, sid in ranges:
-            if start_l <= err_line <= end_l:
-                shot_errors.setdefault(sid, []).append(f"相对行 {err_line - start_l + 1}: {err_msg}")
-                break
-    return shot_errors
-
-
-def _repair_single_shot(
-    comp_name: str,
-    broken_code: str,
-    errors: list[str],
+def build_shot_visual_payloads(
+    plan: dict[str, Any],
+    timeline: dict[str, Any] | None = None,
+    *,
+    use_ai: bool = True,
     model: str = "deepseek-chat",
-) -> str | None:
-    load_env(ROOT / ".env")
-    api_key = os.environ.get("DEEPSEEK_API_KEY")
-    if not api_key:
-        return None
-    from openai import OpenAI
+    on_progress: ProgressCb | None = None,
+) -> dict[str, Any]:
+    """为 director_plan 的所有镜头生成并校验结构化 visualPayload，原地写回 shot。"""
+    shots = list(plan.get("shots") or [])
+    scene_meta = {s.get("id"): s for s in (timeline or {}).get("scenes", [])}
+    chinese = not str(plan.get("metadata", {}).get("language") or "zh-CN").lower().startswith("en")
+    domain = str(plan.get("artDirection", {}).get("domain", "general"))
+    video_title = str(plan.get("metadata", {}).get("title", "科普短片"))
 
-    client = OpenAI(
-        api_key=api_key,
-        base_url=os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
-        timeout=60,
-        max_retries=1,
+    assigned: list[str] = []
+    prev_arch: str | None = None
+    for idx, shot in enumerate(shots):
+        existing = str(shot.get("archetype") or "")
+        scene_type = str(scene_meta.get(shot.get("sceneId"), {}).get("type") or shot.get("kind") or "hero")
+        if existing in ARCHETYPES and existing != prev_arch:
+            arch = existing
+        else:
+            arch = select_shot_archetype(
+                str(shot.get("text", "")),
+                scene_type,
+                idx,
+                prev_arch,
+                is_opening=idx == 0,
+                is_summary=idx == len(shots) - 1 and len(shots) > 1,
+            )
+        shot["archetype"] = arch
+        assigned.append(arch)
+        prev_arch = arch
+
+    fallback_map: dict[str, dict[str, Any]] = {}
+    for idx, shot in enumerate(shots):
+        sc = scene_meta.get(shot.get("sceneId"), {})
+        visual = sc.get("visual") if isinstance(sc.get("visual"), dict) else {}
+        keywords = visual.get("keywords") if isinstance(visual.get("keywords"), list) else None
+        fb = build_fallback_visual_payload(
+            assigned[idx],
+            str(shot.get("text", "")),
+            title=str(sc.get("title") or ""),
+            keywords=keywords,
+            scene_type=str(sc.get("type") or "hero"),
+            seed_index=idx,
+            chinese=chinese,
+        )
+        fallback_map[shot["id"]] = fb
+        shot["visualPayload"] = fb
+
+    used_ai = False
+    ai_count = 0
+    load_env = _load_env_helper()
+    load_env(_project_root() / ".env")
+    if use_ai and shots and os.environ.get("DEEPSEEK_API_KEY"):
+        if on_progress:
+            on_progress(f"正在为 {len(shots)} 个电影镜头提炼高审美结构化排版参数…")
+        enriched: dict[str, dict[str, Any]] = {}
+        with ThreadPoolExecutor(max_workers=min(6, len(shots))) as pool:
+            futs = {}
+            for shot, arch in zip(shots, assigned):
+                item = {**shot, "sceneTitle": scene_meta.get(shot.get("sceneId"), {}).get("title", "")}
+                futs[pool.submit(_request_payload_json, item, arch, video_title=video_title, domain=domain, model=model)] = shot["id"]
+            done = 0
+            for fut in as_completed(futs):
+                sid = futs[fut]
+                done += 1
+                try:
+                    enriched[sid] = fut.result()
+                except Exception:
+                    # 单镜 LLM 失败时沿用其确定性语义载荷，不污染画面、不产简笔画
+                    enriched[sid] = {}
+                if on_progress and (done % 4 == 0 or done == len(shots)):
+                    on_progress(f"视觉排版参数设计进度：{done}/{len(shots)} 镜")
+
+        for shot, arch in zip(shots, assigned):
+            merged = normalize_visual_payload(
+                enriched.get(shot["id"]),
+                arch,
+                fallback_text=str(shot.get("text", "")),
+                fallback_title=str(shot.get("kicker") or ""),
+                chinese=chinese,
+            )
+            shot["visualPayload"] = merged
+            if not validate_visual_payload(merged, arch):
+                ai_count += 1
+            else:
+                shot["visualPayload"] = fallback_map[shot["id"]]
+        used_ai = ai_count > 0
+
+    valid_count = sum(
+        1 for shot in shots if not validate_visual_payload(shot.get("visualPayload"), str(shot.get("archetype")))
     )
-    resp = client.chat.completions.create(
-        model=model,
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    f"你是 TypeScript/React 修复专家。最小化修复组件 `{comp_name}` 中的所有 TypeScript 报错，"
-                    "保留所有动画效果。不要写 import 或 export，不要用 window/document/eval/fetch。"
-                    "只输出修复后的该单个组件代码（不要 Markdown 解释）。"
-                ),
-            },
-            {
-                "role": "user",
-                "content": f"报错信息：\n" + "\n".join(errors[:8]) + f"\n\n原组件代码：\n{broken_code}",
-            },
-        ],
-        temperature=0.1,
-        max_tokens=4096,
-    )
-    fixed = _sanitize_component_code(resp.choices[0].message.content or "")
-    ok, _ = _is_safe_tsx(fixed)
-    if not ok or not re.search(rf"\b(?:const|function)\s+{re.escape(comp_name)}\b", fixed):
-        return None
-    return fixed
-
-
-def reset_generated_scenes() -> None:
-    GENERATED_TSX_PATH.write_text(DEFAULT_EMPTY_TSX, encoding="utf-8")
-
-
-def _isolate_healthy_shots(ordered: list[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
-    """二分隔离法：如果整体 tsc 失败且报错行号外溢，快速筛出所有 100% 编译通过的镜头，绝不连坐丢弃。"""
-    if not ordered:
-        return []
-    tsx, _ = _assemble_tsx_with_ranges(ordered)
-    GENERATED_TSX_PATH.write_text(tsx, encoding="utf-8")
-    ok, _ = _run_remotion_typecheck()
-    if ok:
-        return ordered
-    if len(ordered) == 1:
-        return []
-    mid = len(ordered) // 2
-    return _isolate_healthy_shots(ordered[:mid]) + _isolate_healthy_shots(ordered[mid:])
-
-
-def _converge_healthy(
-    items: list[dict[str, Any]],
-    code_by_shot: dict[str, str],
-) -> tuple[list[tuple[str, str, str]], dict[str, list[str]]]:
-    """把当前所有镜头组装成一个 100% 通过 tsc 的文件，返回健康镜头与各坏镜头的报错。"""
-    ordered = [(it["shotId"], it["compName"], code_by_shot[it["shotId"]]) for it in items if it["shotId"] in code_by_shot]
-    errors: dict[str, list[str]] = {}
-    if not ordered:
-        reset_generated_scenes()
-        return [], errors
-    tsx, ranges = _assemble_tsx_with_ranges(ordered)
-    GENERATED_TSX_PATH.write_text(tsx, encoding="utf-8")
-    ok, err_text = _run_remotion_typecheck()
-    if ok:
-        return ordered, errors
-    errors = _map_tsc_errors_to_shots(err_text, ranges)
-    if errors:
-        ordered = [row for row in ordered if row[0] not in errors]
-    healthy = _isolate_healthy_shots(ordered)
-    if healthy:
-        tsx, _ = _assemble_tsx_with_ranges(healthy)
-        GENERATED_TSX_PATH.write_text(tsx, encoding="utf-8")
-    else:
-        reset_generated_scenes()
-    return healthy, errors
+    if on_progress:
+        on_progress(f"结构化电影排版参数就绪：{valid_count}/{len(shots)} 镜通过美学密度校验")
+    return {
+        "generatedCount": valid_count,
+        "totalShots": len(shots),
+        "payloadCount": valid_count,
+        "usedAi": used_ai,
+    }
 
 
 def generate_bespoke_shot_animations(
@@ -434,143 +752,11 @@ def generate_bespoke_shot_animations(
     model: str = "deepseek-chat",
     on_progress: ProgressCb | None = None,
 ) -> dict[str, Any]:
-    """为 director_plan 中的每一个镜头独立并发生成专属动画，并做单镜精准自修复，追求 100% 覆盖。"""
-    load_env(ROOT / ".env")
-    if not os.environ.get("DEEPSEEK_API_KEY"):
-        reset_generated_scenes()
-        return {"generatedCount": 0, "totalShots": len(plan.get("shots", [])), "usedAi": False}
-
-    shots = plan.get("shots", [])
-    if not shots:
-        reset_generated_scenes()
-        return {"generatedCount": 0, "totalShots": 0, "usedAi": False}
-
-    scene_titles = {s["id"]: s.get("title", "") for s in timeline.get("scenes", [])}
-    visual_style = str(plan.get("metadata", {}).get("visualStyle", "black-gold"))
-    video_title = str(plan.get("metadata", {}).get("title", "AI 科普"))
-    domain = str(plan.get("artDirection", {}).get("domain", "general"))
-    skill_craft = str(((skill or {}).get("artTechnique") or {}).get("svgCraftPrompt", ""))
-    system_prompt = _build_system_prompt(domain, skill_craft)
-
-    items = [
-        {
-            "index": idx,
-            "shotId": shot["id"],
-            "compName": _safe_comp_name(shot["id"], idx),
-            "sceneTitle": scene_titles.get(shot["sceneId"], ""),
-            "text": clean_text(shot.get("text", ""), 140),
-            "duration": int(shot.get("durationInFrames", 120)),
-        }
-        for idx, shot in enumerate(shots)
-    ]
-
-    if on_progress:
-        on_progress(f"正在为全部 {len(items)} 个逐句镜头并行现编专属动画（题材：{domain}）…")
-
-    # 第 1 阶段：6 路并发为每个镜头独立生成专属组件
-    code_by_shot: dict[str, str] = {}
-    comp_by_shot: dict[str, str] = {it["shotId"]: it["compName"] for it in items}
-    completed_count = 0
-
-    with ThreadPoolExecutor(max_workers=min(6, len(items))) as pool:
-        futures = {
-            pool.submit(
-                _request_single_shot,
-                it,
-                system_prompt=system_prompt,
-                video_title=video_title,
-                visual_style=visual_style,
-                prev_text=items[it["index"] - 1]["text"] if it["index"] > 0 else "",
-                model=model,
-            ): it
-            for it in items
-        }
-        for fut in as_completed(futures):
-            it = futures[fut]
-            completed_count += 1
-            try:
-                code_by_shot[it["shotId"]] = fut.result()
-            except Exception:
-                pass
-            if on_progress and (completed_count % 4 == 0 or completed_count == len(items)):
-                on_progress(f"逐镜动画创作进度：{completed_count}/{len(items)} 镜")
-
-    # 第 2 阶段：全量 tsc 审计 + 按行号精准并行修复报错单镜（最多 2 轮）
-    for attempt in range(2):
-        ordered = [(it["shotId"], it["compName"], code_by_shot[it["shotId"]]) for it in items if it["shotId"] in code_by_shot]
-        if not ordered:
-            break
-        tsx, ranges = _assemble_tsx_with_ranges(ordered)
-        GENERATED_TSX_PATH.write_text(tsx, encoding="utf-8")
-        ok, err_text = _run_remotion_typecheck()
-        if ok:
-            return {
-                "generatedCount": len(ordered),
-                "totalShots": len(items),
-                "usedAi": True,
-            }
-
-        shot_errs = _map_tsc_errors_to_shots(err_text, ranges)
-        if not shot_errs:
-            # 极罕见全局错误时退回空文件避免阻断渲染
-            break
-        if on_progress:
-            on_progress(f"第 {attempt + 1} 轮精准修复 {len(shot_errs)} 个镜头的 TypeScript 类型问题…")
-
-        with ThreadPoolExecutor(max_workers=min(6, len(shot_errs))) as pool:
-            rep_futs = {
-                pool.submit(_repair_single_shot, comp_by_shot[sid], code_by_shot[sid], errs, model): sid
-                for sid, errs in shot_errs.items()
-                if sid in code_by_shot
-            }
-            for fut in as_completed(rep_futs):
-                sid = rep_futs[fut]
-                try:
-                    fixed = fut.result()
-                    if fixed:
-                        code_by_shot[sid] = fixed
-                    elif attempt == 1:
-                        code_by_shot.pop(sid, None)
-                except Exception:
-                    if attempt == 1:
-                        code_by_shot.pop(sid, None)
-
-    # 第 3 阶段：收敛健康镜头；对仍缺失的镜头带报错整镜重写（最多 2 轮），而不是直接丢给兜底画面
-    ordered, last_errors = _converge_healthy(items, code_by_shot)
-    strict_prompt = system_prompt + STRICT_REWRITE_NOTE
-    for regen_round in range(2):
-        healthy_ids = {row[0] for row in ordered}
-        missing = [it for it in items if it["shotId"] not in healthy_ids]
-        if not missing:
-            break
-        if on_progress:
-            on_progress(f"第 {regen_round + 1} 轮整镜重写 {len(missing)} 个未通过的镜头…")
-        code_by_shot = {row[0]: row[2] for row in ordered}
-        with ThreadPoolExecutor(max_workers=min(6, len(missing))) as pool:
-            regen_futs = {
-                pool.submit(
-                    _request_single_shot,
-                    it,
-                    system_prompt=strict_prompt,
-                    video_title=video_title,
-                    visual_style=visual_style,
-                    prev_text=items[it["index"] - 1]["text"] if it["index"] > 0 else "",
-                    model=model,
-                    temperature=0.4,
-                    previous_errors=last_errors.get(it["shotId"]),
-                ): it
-                for it in missing
-            }
-            for fut in as_completed(regen_futs):
-                it = regen_futs[fut]
-                try:
-                    code_by_shot[it["shotId"]] = fut.result()
-                except Exception:
-                    pass
-        ordered, last_errors = _converge_healthy(items, code_by_shot)
-
-    return {
-        "generatedCount": len(ordered),
-        "totalShots": len(items),
-        "usedAi": True,
-    }
+    """保持既有调用签名：为每个镜头生成结构化 visualPayload（原地写回 plan）。"""
+    return build_shot_visual_payloads(
+        plan,
+        timeline,
+        use_ai=True,
+        model=model,
+        on_progress=on_progress,
+    )

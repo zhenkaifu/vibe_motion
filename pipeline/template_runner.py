@@ -516,11 +516,13 @@ def run_template_generation(
             skill=skill,
             on_progress=(lambda msg: on_progress("animate", 70, msg)) if on_progress else None,
         )
+        # 把生成的结构化 visualPayload / archetype 回写到分镜计划供 DirectedVideo 渲染
+        dump_json(PUBLIC_DIR / "director_plan.json", plan)
         if on_progress:
             on_progress(
                 "animate",
                 76,
-                f"逐镜专属动画编译通过：{bespoke_stats['generatedCount']}/{bespoke_stats['totalShots']} 镜已由 AI 现编完成",
+                f"电影镜头排版参数就绪：{bespoke_stats['generatedCount']}/{bespoke_stats['totalShots']} 镜已通过美学密度校验",
             )
 
     output_file = None
