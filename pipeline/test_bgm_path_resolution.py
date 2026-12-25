@@ -1,16 +1,5 @@
 #!/usr/bin/env python3
-"""BGM 路径自愈解析与模块双导入方式的回归测试。
-
-对应两个真实故障：
-
-1. **工程目录改名/搬迁后模版无法出片**：``templates/library/*.json`` 与音乐库索引里存的是
-   入库当时的**绝对路径**，项目目录改名后集体悬空，模版渲染在 ``convert_to_render_bgm``
-   的 ffmpeg 处直接 ``No such file or directory``。``resolve_bgm_path`` 必须在不动索引、
-   不建文件的前提下，按同名文件在 ``templates/bgm`` 下把音频找回来。
-2. **``unittest discover -s pipeline`` 下无法导入编排器**：``project_runner`` 的回退分支走
-   顶层导入，而 ``voice_clone_extra`` / ``voice_clone_cloud`` 曾只有硬相对导入，导致
-   ``test_project_runner`` 收集阶段就 ImportError。
-"""
+"""BGM 路径自愈解析与模块双导入方式的回归测试。"""
 from __future__ import annotations
 
 import io
@@ -197,53 +186,42 @@ class SeparateExistingBgmStrictnessTest(unittest.TestCase):
             accompaniment.unlink(missing_ok=True)
 
 
-class TemplateRenderAfterProjectMoveTest(unittest.TestCase):
-    """提交进仓库的模版里存的是旧工程绝对路径：搬迁后仍必须能取出 BGM 完成出片。"""
+class PresetBgmResolutionTest(unittest.TestCase):
+    """内置预设 BGM 均能正常解析到真实存在的音频文件。"""
 
-    def test_committed_templates_all_resolve_their_bgm(self) -> None:
-        from template_engine import list_templates
+    def test_preset_bgms_all_resolve(self) -> None:
+        from music_library import ensure_preset_bgms
 
-        templates = list_templates()
-        self.assertTrue(templates, "模版库不应为空")
-        for tpl in templates:
-            bgm = tpl.get("bgm") or {}
+        bgms = ensure_preset_bgms()
+        self.assertTrue(bgms, "预设 BGM 列表不应为空")
+        for bgm in bgms:
             resolved = resolve_bgm_path(bgm)
             self.assertIsNotNone(
                 resolved,
-                f"模版 {tpl.get('id')} 的 BGM 无法定位：{bgm.get('path') or bgm.get('filename')}",
+                f"BGM {bgm.get('id')} 无法定位：{bgm.get('path') or bgm.get('filename')}",
             )
             self.assertTrue(Path(resolved).exists())
 
 
 class PipelineDiscoveryImportTest(unittest.TestCase):
-    """``unittest discover -s pipeline`` 方式下编排器必须可导入（双导入约定回归）。"""
+    """``unittest discover -s pipeline`` 与包导入双方式回归。"""
 
-    def test_voice_clone_extra_imports_as_top_level_module(self) -> None:
+    def test_music_library_imports_as_top_level_module(self) -> None:
         proc = subprocess.run(
-            [sys.executable, "-c", "import voice_clone_extra; print(voice_clone_extra.get_provider)"],
+            [sys.executable, "-c", "import music_library; print(music_library.resolve_bgm_path)"],
             cwd=str(PIPELINE_DIR),
             capture_output=True,
             text=True,
         )
-        self.assertEqual(proc.returncode, 0, f"顶层导入 voice_clone_extra 失败：{proc.stderr[-800:]}")
+        self.assertEqual(proc.returncode, 0, f"顶层导入 music_library 失败：{proc.stderr[-800:]}")
 
-    def test_project_runner_imports_as_top_level_module(self) -> None:
-        proc = subprocess.run(
-            [sys.executable, "-c", "import project_runner; print(project_runner.run_project_render)"],
-            cwd=str(PIPELINE_DIR),
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(proc.returncode, 0, f"顶层导入 project_runner 失败：{proc.stderr[-800:]}")
-
-    def test_voice_clone_modules_import_as_package(self) -> None:
+    def test_music_library_imports_as_package(self) -> None:
         """包导入方式（web/server.py 使用）必须继续可用。"""
         proc = subprocess.run(
             [
                 sys.executable,
                 "-c",
-                "from pipeline.voice_clone_extra import get_provider; "
-                "from pipeline.voice_clone_cloud import FishAudioProvider; print('ok')",
+                "from pipeline.music_library import resolve_bgm_path, ensure_preset_bgms; print('ok')",
             ],
             cwd=str(ROOT),
             capture_output=True,

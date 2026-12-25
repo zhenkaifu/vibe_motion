@@ -1,0 +1,478 @@
+{
+  "jobId": "vm_3497c27909",
+  "topic": "《清净经》的终极智慧：清静，才是最强大的力量",
+  "scriptText": "很多人第一次听到《清净经》，会以为它劝人远离尘世、消极避世。但经文开篇就说：“大道无形，生育天地；大道无情，运行日月。”它描述的，是宇宙最根本的规律——无形无相，却主宰万物。所以，清静不是让你躲进深山，而是让你拨开杂念，看清事物本来的样子。心若澄明，世界自现。\n经文一针见血：“人神好清，而心扰之；人心好静，而欲牵之。”我们的本性渴望清静，但欲望像藤蔓一样缠绕内心，让人不得安宁。这不是要你消灭欲望，而是看清欲望如何牵引你。当你意识到“被牵”的那一刻，你已经站在了清静的起点上。\n《清净经》说：“常能遣其欲，而心自静；澄其心，而神自清。”这背后是一种强大的定力——不是压抑情绪，而是不被情绪带走。就像深潭，表面风起云涌，潭底始终安稳。真正的清静，是在纷乱中依然能听见自己内心的声音，在诱惑面前依然能守住方向。\n那具体怎么做？经文其实给了方法。第一，“遣其欲，而心自静；澄其心，而神自清”——每天留出十分钟，把此刻最牵动你的一个念头写下来，看清它，然后放下，这就是遣欲澄心。第二，“内观其心，心无其心”——静坐时向内看：这个焦虑的念头，它真的有一个实体吗？看清它只是来来去去，心便松了。第三，“观空亦空，空无所空”——连“我要清静”这个念头也放下，不刻意追求空，才是真清静。第四，“得悟道者，常清静矣”——把这份觉察带进日常：吃饭时只吃饭，走路时只走路。方法不在远方，就在经文里。\n今天的世界比任何时候都喧嚣，信息、欲望、焦虑无孔不入。《清净经》的智慧恰恰在此刻珍贵：它不要求你逃离，而是教你在红尘中修一颗清静心。当你不再被外物牵着走，你就拥有了真正的自由——那是一种看清全局后的从容，一种不动声色的力量。清静，才是这个时代最稀缺的竞争力。",
+  "scriptSessionId": "script_3ee3ea2aee",
+  "visualStyle": "black_gold_cinema",
+  "bgmId": "upload-ba840653c8",
+  "language": "zh-CN",
+  "status": "failed",
+  "createdAt": 1798177776,
+  "updatedAt": 1798177812,
+  "plan": {
+    "metadata": {
+      "fps": 30,
+      "width": 1920,
+      "height": 1080,
+      "totalFrames": 4456,
+      "visualStyle": "black_gold_cinema",
+      "jobId": "vm_3497c27909",
+      "language": "zh-CN",
+      "hasAudio": false,
+      "audioFile": "voiceover.wav",
+      "hasBgm": true,
+      "bgmFile": "bgm.wav",
+      "bgmVolume": 0.24,
+      "hasAnimationSfx": false,
+      "animationSfxFile": "animation_sfx.wav",
+      "animationSfxVolume": 0.72,
+      "hasSoundscape": false,
+      "soundscapeFile": "soundscape.wav",
+      "soundscapeVolume": 0.35,
+      "hasTransitionSfx": false,
+      "transitionSfxFile": "transition.wav"
+    },
+    "artBible": {
+      "themeId": "black_gold_cinema",
+      "narrativeTone": "深邃、庄重、史诗纪录片质感：以低沉而克制的旁白为骨架，画面如青铜礼器般沉稳，情绪从“误解”逐步推进到“洞见”，最终落于“不动声色的力量”。",
+      "colorDirectives": "曜石暗底（#0B0B0D）配拉丝鎏金（#C9A45C）与暖琥珀高光（#E8B86A）；高光仅用于结构线与关键意象，暗部保留层次；严禁廉价荧光绿紫，整体色温偏暖，金色需带金属拉丝质感而非纯色平涂。",
+      "typographyRule": "衬线史诗大字（思源宋体/Noto Serif SC Heavy 或同类）配极细金色分割线与小号注记；标题字距略放，注记使用细体；画面留白≥32%，文字不压满画面，金色分割线宽度不超过画面宽度的1/3。",
+      "motionRule": "大阻尼电影级推进（ease-out 长尾，缓入缓出）+ 光晕流转与笔画描绘；转场使用遮罩擦除、穿越推进、光扫、交叉滑动；严禁纯线性 opacity 淡入淡出，任何元素出现需带位移/遮罩/光扫中的至少一种。",
+      "seed": 352929,
+      "motif": "以“水与镜”为核心母题：深潭、涟漪、倒影、澄明水面；辅以“藤蔓/丝线”表现欲望牵引，“金线/笔画”表现经文书写，“光晕”表现澄明与觉察；所有意象保持黑金电影质感，避免卡通化。"
+    },
+    "segments": [
+      {
+        "id": "segment_01",
+        "index": 0,
+        "startFrame": 0,
+        "durationInFrames": 600,
+        "beatAccentFrames": [
+          0,
+          24,
+          88,
+          152,
+          217,
+          281,
+          345,
+          409,
+          473,
+          537
+        ],
+        "shots": [
+          {
+            "id": "seg01_shot01",
+            "startOffsetFrame": 0,
+            "durationInFrames": 207,
+            "text": "很多人第一次听到《清净经》，会以为它劝人远离尘世、消极避世",
+            "words": []
+          },
+          {
+            "id": "seg01_shot02",
+            "startOffsetFrame": 207,
+            "durationInFrames": 200,
+            "text": "但经文开篇就说：“大道无形，生育天地；大道无情，运行日月",
+            "words": []
+          },
+          {
+            "id": "seg01_shot03",
+            "startOffsetFrame": 407,
+            "durationInFrames": 193,
+            "text": "”它描述的，是宇宙最根本的规律——无形无相，却主宰万物",
+            "words": []
+          }
+        ],
+        "title": "无形之道：宇宙的底层规律",
+        "transitionIn": "mask-wipe",
+        "assignedVisualConcept": "无形之手：以暗场中缓慢旋转的鎏金星轨与不可见引力线，表现“大道无形却主宰万物”的宇宙规律；星轨如金丝拉丝，引力线以极细金线勾勒，不出现具象神像。",
+        "assignedComposition": "中心对称的宇宙曼陀罗构图：画面中央留出≥40%暗场，星轨以同心圆环向外扩散，文字置于下方三分之一处，金色分割线横贯但不触边。",
+        "assignedMotion": "大阻尼缓慢推进（镜头从星轨外环向中心推进，速度递减）+ 金线笔画描绘（引力线逐段描出）+ 光晕沿星轨流转，转场以遮罩擦除揭开。"
+      },
+      {
+        "id": "segment_02",
+        "index": 1,
+        "startFrame": 600,
+        "durationInFrames": 514,
+        "beatAccentFrames": [
+          2,
+          66,
+          130,
+          194,
+          258,
+          322,
+          387,
+          451
+        ],
+        "shots": [
+          {
+            "id": "seg02_shot01",
+            "startOffsetFrame": 0,
+            "durationInFrames": 225,
+            "text": "所以，清静不是让你躲进深山，而是让你拨开杂念，看清事物本来的样子",
+            "words": []
+          },
+          {
+            "id": "seg02_shot02",
+            "startOffsetFrame": 225,
+            "durationInFrames": 96,
+            "text": "心若澄明，世界自现",
+            "words": []
+          },
+          {
+            "id": "seg02_shot03",
+            "startOffsetFrame": 321,
+            "durationInFrames": 193,
+            "text": "经文一针见血：“人神好清，而心扰之；人心好静，而欲牵之",
+            "words": []
+          }
+        ],
+        "title": "拨开杂念：澄明之镜",
+        "transitionIn": "zoom-through",
+        "assignedVisualConcept": "澄明水面：以深潭水面为镜，杂念如漂浮金尘被拨开，水面逐渐映出清晰倒影；以“拨开”动作表现“看清事物本来的样子”，倒影为抽象星云而非具体景物。",
+        "assignedComposition": "上下分割的镜面构图：上半为暗场与漂浮金尘，下半为水面倒影，水平金线作为镜面分界，文字置于镜面上方留白区，左右留白≥32%。",
+        "assignedMotion": "穿越推进（镜头穿过漂浮金尘向水面推进）+ 光扫自左向右掠过水面 + 倒影以遮罩擦除渐显，严禁线性淡入。"
+      },
+      {
+        "id": "segment_03",
+        "index": 2,
+        "startFrame": 1114,
+        "durationInFrames": 550,
+        "beatAccentFrames": [
+          1,
+          65,
+          129,
+          193,
+          258,
+          322,
+          386,
+          450,
+          514
+        ],
+        "shots": [
+          {
+            "id": "seg03_shot01",
+            "startOffsetFrame": 0,
+            "durationInFrames": 214,
+            "text": "”我们的本性渴望清静，但欲望像藤蔓一样缠绕内心，让人不得安宁",
+            "words": []
+          },
+          {
+            "id": "seg03_shot02",
+            "startOffsetFrame": 214,
+            "durationInFrames": 150,
+            "text": "这不是要你消灭欲望，而是看清欲望如何牵引你",
+            "words": []
+          },
+          {
+            "id": "seg03_shot03",
+            "startOffsetFrame": 364,
+            "durationInFrames": 186,
+            "text": "当你意识到“被牵”的那一刻，你已经站在了清静的起点上",
+            "words": []
+          }
+        ],
+        "title": "欲望之藤：被牵的觉察",
+        "transitionIn": "light-sweep",
+        "assignedVisualConcept": "金丝藤蔓：以细密鎏金丝线如藤蔓般缠绕一个抽象人形轮廓（仅以光晕勾勒，不画五官），丝线随欲望牵引而收紧；当“被牵”被意识到时，丝线在一点亮起琥珀光，形成觉察的起点。",
+        "assignedComposition": "对角线缠绕构图：藤蔓丝线自左下向右上斜向缠绕，人形光晕位于画面偏左，右侧留白≥35%放置文字，金色分割线沿对角线方向延伸。",
+        "assignedMotion": "光扫转场（一道暖琥珀光自左上扫至右下揭开画面）+ 丝线笔画描绘（藤蔓逐段生长缠绕）+ 大阻尼推近至觉察光点。"
+      },
+      {
+        "id": "segment_04",
+        "index": 3,
+        "startFrame": 1664,
+        "durationInFrames": 529,
+        "beatAccentFrames": [
+          29,
+          93,
+          157,
+          221,
+          285,
+          349,
+          414,
+          478
+        ],
+        "shots": [
+          {
+            "id": "seg04_shot01",
+            "startOffsetFrame": 0,
+            "durationInFrames": 193,
+            "text": "《清净经》说：“常能遣其欲，而心自静；澄其心，而神自清",
+            "words": []
+          },
+          {
+            "id": "seg04_shot02",
+            "startOffsetFrame": 193,
+            "durationInFrames": 207,
+            "text": "”这背后是一种强大的定力——不是压抑情绪，而是不被情绪带走",
+            "words": []
+          },
+          {
+            "id": "seg04_shot03",
+            "startOffsetFrame": 400,
+            "durationInFrames": 129,
+            "text": "就像深潭，表面风起云涌，潭底始终安稳",
+            "words": []
+          }
+        ],
+        "title": "深潭定力：表面风起，潭底安稳",
+        "transitionIn": "cross-slide",
+        "assignedVisualConcept": "深潭剖面：以垂直剖面表现水面风起云涌（金色涟漪与飘动光尘）与潭底始终安稳（暗场中静止的琥珀光核）；以“定力”为隐喻，情绪如水面波动，核心如潭底不动。",
+        "assignedComposition": "垂直分层构图：画面上三分之一为波动水面，下三分之二为深潭暗场与底部光核，垂直金线作为剖面轴线，文字置于右侧留白区，留白≥32%。",
+        "assignedMotion": "交叉滑动转场（水面层与潭底层反向滑动错位接入）+ 大阻尼下潜推进（镜头向潭底光核缓慢下移）+ 光晕在潭底呼吸式流转。"
+      },
+      {
+        "id": "segment_05",
+        "index": 4,
+        "startFrame": 2193,
+        "durationInFrames": 642,
+        "beatAccentFrames": [
+          13,
+          77,
+          141,
+          205,
+          270,
+          334,
+          398,
+          462,
+          526,
+          590
+        ],
+        "shots": [
+          {
+            "id": "seg05_shot01",
+            "startOffsetFrame": 0,
+            "durationInFrames": 225,
+            "text": "真正的清静，是在纷乱中依然能听见自己内心的声音，在诱惑面前依然能守住方向",
+            "words": []
+          },
+          {
+            "id": "seg05_shot02",
+            "startOffsetFrame": 225,
+            "durationInFrames": 96,
+            "text": "那具体怎么做",
+            "words": []
+          },
+          {
+            "id": "seg05_shot03",
+            "startOffsetFrame": 321,
+            "durationInFrames": 96,
+            "text": "经文其实给了方法",
+            "words": []
+          },
+          {
+            "id": "seg05_shot04",
+            "startOffsetFrame": 417,
+            "durationInFrames": 225,
+            "text": "第一，“遣其欲，而心自静；澄其心，而神自清”——每天留出十分钟，把此刻最牵动你的一个念头写下来，看清它，然后放下，这就是遣欲澄心",
+            "words": []
+          }
+        ],
+        "title": "遣欲澄心：十分钟的书写",
+        "transitionIn": "mask-wipe",
+        "assignedVisualConcept": "金线书写：以一支无形金笔在暗场中书写“遣其欲，而心自静；澄其心，而神自清”，笔画逐段描出后化为金尘飘散；以“写下来，看清它，然后放下”为动作隐喻，金尘飘散即放下。",
+        "assignedComposition": "左文右空的书写构图：经文金线书写占据画面左侧三分之二，右侧留出≥35%暗场与极细注记，金色分割线位于文字下方，不触边。",
+        "assignedMotion": "遮罩擦除转场（自左向右擦开画面）+ 笔画描绘（金线逐字描出）+ 金尘以光晕流转飘散，镜头大阻尼轻微推进。"
+      },
+      {
+        "id": "segment_06",
+        "index": 5,
+        "startFrame": 2835,
+        "durationInFrames": 550,
+        "beatAccentFrames": [
+          13,
+          77,
+          141,
+          205,
+          269,
+          333,
+          398,
+          462,
+          526
+        ],
+        "shots": [
+          {
+            "id": "seg06_shot01",
+            "startOffsetFrame": 0,
+            "durationInFrames": 225,
+            "text": "第二，“内观其心，心无其心”——静坐时向内看：这个焦虑的念头，它真的有一个实体吗",
+            "words": []
+          },
+          {
+            "id": "seg06_shot02",
+            "startOffsetFrame": 225,
+            "durationInFrames": 100,
+            "text": "看清它只是来来去去，心便松了",
+            "words": []
+          },
+          {
+            "id": "seg06_shot03",
+            "startOffsetFrame": 325,
+            "durationInFrames": 225,
+            "text": "第三，“观空亦空，空无所空”——连“我要清静”这个念头也放下，不刻意追求空，才是真清静",
+            "words": []
+          }
+        ],
+        "title": "内观其心：念头无实体",
+        "transitionIn": "zoom-through",
+        "assignedVisualConcept": "念头如云：以暗场中层层叠叠的半透明金色云气表现“焦虑的念头”，镜头向内穿透云层，发现云层中心空无一物，仅余光晕；再以“观空亦空”表现连“追求空”的念头也化为光尘消散。",
+        "assignedComposition": "同心层叠构图：云气以同心圆层叠向中心收拢，中心留出≥40%纯暗场，文字置于下方留白区，金色分割线呈弧形环绕中心。",
+        "assignedMotion": "穿越推进转场（镜头穿透云层向中心推进）+ 光晕流转（云气边缘琥珀光流动）+ 云层以遮罩擦除逐层消散，严禁线性淡出。"
+      },
+      {
+        "id": "segment_07",
+        "index": 6,
+        "startFrame": 3385,
+        "durationInFrames": 507,
+        "beatAccentFrames": [
+          40,
+          104,
+          168,
+          233,
+          297,
+          361,
+          425,
+          489
+        ],
+        "shots": [
+          {
+            "id": "seg07_shot01",
+            "startOffsetFrame": 0,
+            "durationInFrames": 225,
+            "text": "第四，“得悟道者，常清静矣”——把这份觉察带进日常：吃饭时只吃饭，走路时只走路",
+            "words": []
+          },
+          {
+            "id": "seg07_shot02",
+            "startOffsetFrame": 225,
+            "durationInFrames": 96,
+            "text": "方法不在远方，就在经文里",
+            "words": []
+          },
+          {
+            "id": "seg07_shot03",
+            "startOffsetFrame": 321,
+            "durationInFrames": 186,
+            "text": "今天的世界比任何时候都喧嚣，信息、欲望、焦虑无孔不入",
+            "words": []
+          }
+        ],
+        "title": "日常即道：吃饭时只吃饭",
+        "transitionIn": "light-sweep",
+        "assignedVisualConcept": "日常微光：以极简黑金场景表现“吃饭时只吃饭，走路时只走路”——一只鎏金碗的轮廓光、一串脚步的金色光点轨迹，均以光晕与金线勾勒，不画具体人物；背景为喧嚣信息流（暗场中快速滑过的金色细线）被一道光扫净。",
+        "assignedComposition": "散点聚焦构图：画面以三个分散的微光焦点（碗、脚步轨迹、净空光斑）构成三角分布，文字置于三角中心留白区，留白≥35%，金色分割线连接焦点但不闭合。",
+        "assignedMotion": "光扫转场（暖琥珀光自右向左扫过，净去信息流细线）+ 光点以笔画描绘逐一点亮 + 大阻尼轻微推近至中心文字。"
+      },
+      {
+        "id": "segment_08",
+        "index": 7,
+        "startFrame": 3892,
+        "durationInFrames": 564,
+        "beatAccentFrames": [
+          46,
+          111,
+          175,
+          239,
+          303,
+          367,
+          432,
+          496,
+          560
+        ],
+        "shots": [
+          {
+            "id": "seg08_shot01",
+            "startOffsetFrame": 0,
+            "durationInFrames": 225,
+            "text": "《清净经》的智慧恰恰在此刻珍贵：它不要求你逃离，而是教你在红尘中修一颗清静心",
+            "words": []
+          },
+          {
+            "id": "seg08_shot02",
+            "startOffsetFrame": 225,
+            "durationInFrames": 225,
+            "text": "当你不再被外物牵着走，你就拥有了真正的自由——那是一种看清全局后的从容，一种不动声色的力量",
+            "words": []
+          },
+          {
+            "id": "seg08_shot03",
+            "startOffsetFrame": 450,
+            "durationInFrames": 114,
+            "text": "清静，才是这个时代最稀缺的竞争力",
+            "words": []
+          }
+        ],
+        "title": "红尘清静：不动声色的力量",
+        "transitionIn": "cross-slide",
+        "assignedVisualConcept": "红尘中的定海针：以暗场中翻涌的金色红尘浪潮为背景，中心一枚静止的琥珀光针（定海针）不动如山，浪潮绕行而不侵；最终光针化为一道稳定的金色光束，表现“看清全局后的从容”与“最稀缺的竞争力”。",
+        "assignedComposition": "中心稳定构图：光针位于画面正中偏下，浪潮以弧形环绕，上方留出≥40%暗场放置终章大字，金色分割线水平贯穿但不触边，左右留白对称。",
+        "assignedMotion": "交叉滑动转场（浪潮层与光针层反向滑动接入）+ 大阻尼推进至光针 + 光晕沿光束稳定流转，浪潮以遮罩擦除退去，收束于静止光束。"
+      }
+    ]
+  },
+  "segmentStates": {
+    "segment_01": {
+      "status": "failed",
+      "title": "无形之道：宇宙的底层规律",
+      "attempt": 3,
+      "maxAttempts": 3,
+      "feedback": "TypeScript 编译检查未通过：\nsrc/director/generated/Segment_01.tsx(57,41): error TS2345: Argument of type 'number' is not assignable to parameter of type 'MotionSpringConfig'.\nsrc/director/generated/Segment_01.tsx(67,31): error TS2345: Argument of type 'number' is not assignable to parameter of type 'readonly number[]'.\nsrc/director/generated/Segment_01.tsx(141,43): error TS2345: Argument of type 'number' is not assignable to parameter of type 'MotionSpringConfig'.\nsrc/director/generated/Segment_01.tsx(245,48): error TS2345: Argument of type 'number' is not assignable to parameter of type 'MotionSpringConfig'.\nsrc/director/generated/Segment_01.tsx(269,57): error TS2345: Argument of type 'number' is not assignable to parameter of type 'MotionSpringConfig'.",
+      "errors": [
+        "src/director/generated/Segment_01.tsx(1,3): error TS1443: Module declaration names may only use ' or \" quoted strings.",
+        "src/director/generated/Segment_01.tsx(224,21): error TS1434: Unexpected keyword or identifier.",
+        "src/director/generated/Segment_01.tsx(225,21): error TS1005: ';' expected.",
+        "src/director/generated/Segment_01.tsx(226,20): error TS1005: ';' expected.",
+        "src/director/generated/Segment_01.tsx(227,19): error TS1005: ';' expected.",
+        "src/director/generated/Segment_01.tsx(228,19): error TS1005: ';' expected.",
+        "src/director/generated/Segment_01.tsx(234,23): error TS1005: ';' expected.",
+        "src/director/generated/Segment_01.tsx(251,19): error TS1005: ';' expected.",
+        "src/director/generated/Segment_01.tsx(251,21): error TS1005: ';' expected.",
+        "src/director/generated/Segment_01.tsx(251,23): error TS1005: ';' expected.",
+        "src/director/generated/Segment_01.tsx(251,32): error TS1434: Unexpected keyword or identifier.",
+        "src/director/generated/Segment_01.tsx(255,23): error TS1005: ';' expected.",
+        "src/director/generated/Segment_01.tsx(255,30): error TS1005: ',' expected.",
+        "src/director/generated/Segment_01.tsx(255,42): error TS1005: ';' expected.",
+        "src/director/generated/Segment_01.tsx(255,54): error TS1005: ',' expected."
+      ]
+    },
+    "segment_02": {
+      "status": "queued",
+      "title": "拨开杂念：澄明之镜",
+      "attempt": 0
+    },
+    "segment_03": {
+      "status": "queued",
+      "title": "欲望之藤：被牵的觉察",
+      "attempt": 0
+    },
+    "segment_04": {
+      "status": "queued",
+      "title": "深潭定力：表面风起，潭底安稳",
+      "attempt": 0
+    },
+    "segment_05": {
+      "status": "queued",
+      "title": "遣欲澄心：十分钟的书写",
+      "attempt": 0
+    },
+    "segment_06": {
+      "status": "queued",
+      "title": "内观其心：念头无实体",
+      "attempt": 0
+    },
+    "segment_07": {
+      "status": "queued",
+      "title": "日常即道：吃饭时只吃饭",
+      "attempt": 0
+    },
+    "segment_08": {
+      "status": "queued",
+      "title": "红尘清静：不动声色的力量",
+      "attempt": 0
+    }
+  },
+  "stills": [],
+  "outputVideo": null,
+  "error": "[segment_01] 超过最大自动修复次数（2 次）仍未通过门禁校验：src/director/generated/Segment_01.tsx(1,3): error TS1443: Module declaration names may only use ' or \" quoted strings.；src/director/generated/Segment_01.tsx(224,21): error TS1434: Unexpected keyword or identifier.；src/director/generated/Segment_01.tsx(225,21): error TS1005: ';' expected.；src/director/generated/Segment_01.tsx(226,20): error TS1005: ';' expected.",
+  "failedSegmentId": "segment_01"
+}

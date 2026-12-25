@@ -1,823 +1,297 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>BeatTemplate Studio · 音乐节拍科普视频模版工作台</title>
-  <link rel="stylesheet" href="/static/styles.css?v=5" />
+  <title>VibeMotion Studio · AI 脚本对话打磨 &amp; 分段原创动态科普视频工坊</title>
+  <link rel="stylesheet" href="/static/styles.css?v=7" />
 </head>
-<body data-studio-mode="vibemotion">
-  <div class="app-shell" id="appShell" data-studio-mode="vibemotion">
-    <header class="topbar">
-      <div class="brand" id="brandHome" role="button" tabindex="0">
-        <span class="brand-mark">◈</span>
+<body class="vm-body">
+  <div class="vm-app-shell">
+    <header class="vm-header">
+      <div class="vm-brand">
+        <span class="vm-brand-mark" aria-hidden="true">◈</span>
         <div>
-          <div class="brand-title">BEAT TEMPLATE STUDIO</div>
-          <div class="brand-sub">Anything2Explainer · 音乐节拍驱动的科普视频模版</div>
+          <h1 class="vm-brand-title">VIBEMOTION STUDIO</h1>
+          <p class="vm-brand-sub">先由 AI 撰写视频脚本并多轮对话打磨，再逐段原生生成电影级动态科普视频</p>
         </div>
       </div>
 
-      <!-- 双模式 Studio 切换器：VibeMotion 科普 / Project IP 发布 -->
-      <div class="studio-mode-switch" id="studio-mode-switch" role="tablist" aria-label="Studio 工作模式">
-        <button
-          type="button"
-          class="studio-mode-btn active"
-          id="studioModeVibemotion"
-          data-mode="vibemotion"
-          role="tab"
-          aria-selected="true"
-        >
-          <span class="studio-mode-btn-label">VibeMotion 科普</span>
-          <span class="studio-mode-btn-sub">音乐节拍驱动 · 任意主题科普成片</span>
-        </button>
-        <button
-          type="button"
-          class="studio-mode-btn"
-          id="studioModeProjectIp"
-          data-mode="project-ip"
-          role="tab"
-          aria-selected="false"
-        >
-          <span class="studio-mode-btn-label">Project IP 发布</span>
-          <span class="studio-mode-btn-sub">仓库洞察 · IP 口播宣发片</span>
-        </button>
-      </div>
-
-      <nav class="nav-tabs" aria-label="主导航">
-        <button class="nav-tab active" data-view="gallery">模版库</button>
-        <button class="nav-tab" data-view="creator">用音乐做模版</button>
-        <button class="nav-tab" data-view="extractor">从视频拆解</button>
-        <button class="nav-tab" data-view="skills">Skill 技能库 <span class="badge-count" id="skillsBadge">0</span></button>
-        <button class="nav-tab" data-view="workspace" id="navWorkspace">模版创作台</button>
-        <button class="nav-tab" data-view="history">生成记录 <span class="badge-count" id="jobsBadge">0</span></button>
+      <nav class="vm-step-nav" aria-label="创作流程导航">
+        <a class="vm-nav-pill is-active" href="#vm-input-panel">01 主题与风格</a>
+        <a class="vm-nav-pill" href="#vm-script-workshop-panel">02 脚本审查对话</a>
+        <a class="vm-nav-pill" href="#vm-plan-panel">03 分段导演总纲</a>
+        <a class="vm-nav-pill" href="#vm-progress-panel">04 原生代码生成</a>
+        <a class="vm-nav-pill" href="#vm-stills-panel">05 静帧与单段重写</a>
+        <a class="vm-nav-pill" href="#vm-video-panel">06 成片与历史</a>
       </nav>
 
-      <div class="status-pills" id="healthPills">
-        <span class="pill pill-muted">检测环境中…</span>
-      </div>
-
-      <!-- 次级入口：IP 声纹库（Project IP 档案与声纹管理） -->
-      <div class="topbar-secondary" id="studioSecondary">
-        <button type="button" class="btn btn-ghost btn-sm" id="btn-ip-profiles">IP 声纹库</button>
+      <div class="vm-header-right">
+        <button id="vm-open-apikey-btn" class="vm-btn vm-btn-secondary vm-btn-sm" type="button">⚙ 配置 API Key</button>
+        <div id="vm-health-banner" class="vm-health-banner vm-health-unknown" role="status">
+          <span id="vm-health-text">正在探测服务状态…</span>
+          <button id="vm-health-retry-btn" class="vm-btn vm-btn-ghost vm-hidden" type="button">重试连接</button>
+        </div>
       </div>
     </header>
 
-    <main class="main-content">
-      <!-- 1. 模版库 -->
-      <section class="view active" id="view-gallery">
-        <div class="hero-banner">
+    <div id="vm-apikey-alert" class="vm-alert vm-alert-warn vm-hidden" role="alert">
+      <div class="vm-alert-row">
+        <div>
+          <strong>未检测到服务端模型密钥配置：</strong>
+          请先配置 DeepSeek API 密钥后再执行 AI 脚本与视频生成（配置后立即生效，无需重启服务）。
+        </div>
+        <button id="vm-alert-open-apikey-btn" class="vm-btn vm-btn-primary vm-btn-sm" type="button">立即配置 API Key</button>
+      </div>
+    </div>
+
+    <section class="vm-hero-banner">
+      <div>
+        <div class="vm-eyebrow">SCRIPT-FIRST · ZERO-TEMPLATE · SEGMENTED MOTION ENGINE</div>
+        <h2 class="vm-hero-title">先和 AI 打磨好视频脚本，再逐段精工生成全原创动态大片</h2>
+        <p class="vm-hero-desc">
+          输入任意科普主题，AI 先产出结构化分幕脚本供你审查与多轮对话修改；确认后再按段落实时编写原生 Remotion 动画代码，
+          配合滑动视觉记忆与四重门禁，确保全片零重复构图、零简笔画套壳。
+        </p>
+      </div>
+      <div class="vm-hero-metrics">
+        <div class="vm-metric-chip"><strong>先审脚本</strong><span>多轮对话打磨满意再出片</span></div>
+        <div class="vm-metric-chip"><strong>零预制模板</strong><span>每段 100% 原生 TSX 创作</span></div>
+        <div class="vm-metric-chip"><strong>单段重写</strong><span>静帧预览后可局部秒级微调</span></div>
+      </div>
+    </section>
+
+    <main class="vm-main">
+      <!-- Step 1: 创作输入与风格 / BGM 选择 -->
+      <section id="vm-input-panel" class="vm-card">
+        <div class="vm-step-head">
+          <span class="vm-step-num">01</span>
           <div>
-            <div class="eyebrow">MUSIC-DRIVEN EXPLAINER TEMPLATES</div>
-            <h1>先锁住音乐节奏，再一键量产科普视频</h1>
-            <p class="hero-desc">
-              AI 自动分析背景音乐的 BPM、强拍与能量段落，把镜头切点、画面风格和字数预算固化为模版。
-              以后进入模版<strong>只需输入一个新主题</strong>，无需反复沟通，直接按节拍生成 1080p 黑金科普成片。
-            </p>
-          </div>
-          <div class="hero-actions">
-            <button class="btn btn-gold btn-lg" id="btnGoCreator">＋ 用音乐制作新模版</button>
-            <button class="btn btn-ghost btn-lg" id="btnGoExtractor">✦ 从参考视频提取模版 &amp; Skill</button>
+            <h2>创作主题、视觉基调与背景音乐</h2>
+            <p class="vm-muted">先输入主题让 AI 写初版视频脚本，审查并对话修改满意后再生成视频；若已有成熟文案也可直接进入分段导演总纲。</p>
           </div>
         </div>
 
-        <div class="toolbar">
-          <div class="filter-pills" id="genreFilters">
-            <button class="filter-pill active" data-genre="all">全部风格</button>
-          </div>
-          <div class="toolbar-meta" id="templateCountLabel">加载模版中…</div>
+        <div class="vm-form-grid">
+          <label class="vm-field">
+            <span>视频主题 / 创意方向</span>
+            <input id="vm-topic-input" type="text" placeholder="例如：用通俗语言解释量子纠缠为什么不能超光速传信息" />
+          </label>
+          <label class="vm-field vm-field-narrow">
+            <span>目标时长（秒）</span>
+            <input id="vm-duration-input" type="number" min="20" max="300" value="60" />
+          </label>
+          <label class="vm-field vm-field-narrow">
+            <span>配音语言</span>
+            <select id="vm-language-select">
+              <option value="zh-CN">中文 (zh-CN)</option>
+              <option value="en-US">English (en-US)</option>
+            </select>
+          </label>
         </div>
 
-        <div class="template-grid" id="templateGrid"></div>
-      </section>
+        <label class="vm-field">
+          <span>补充要求或已有口播文案（可选）</span>
+          <textarea id="vm-script-input" rows="3" placeholder="让 AI 先写脚本时可填受众定位、语气或必讲案例；若已有完整文案，贴入后可点「直接生成分段导演总纲」"></textarea>
+        </label>
 
-      <!-- 2. 用音乐制作新模版 -->
-      <section class="view" id="view-creator">
-        <div class="section-header">
-          <div>
-            <div class="eyebrow">STEP 1 & 2 · ANALYZE MUSIC & BUILD TEMPLATE</div>
-            <h2>用背景音乐制作可复用模版</h2>
-            <p class="muted">选一首内置风格 BGM 或上传自己的 MP3/WAV，AI 会提取真实 BPM、强拍与高潮段落，并结合你的主题方向生成专属模版。</p>
-          </div>
+        <div class="vm-subblock">
+          <div class="vm-subblock-title">选择纯美学视觉基调（四套电影/杂志设计 Token，零固定画面模板）</div>
+          <div id="vm-theme-grid" class="vm-theme-grid"></div>
         </div>
 
-        <div class="creator-layout">
-          <!-- 左侧：音乐选择与上传 -->
-          <div class="panel">
-            <div class="panel-title-row">
-              <h3>1. 选择或上传背景音乐</h3>
-              <span class="muted-sm" id="bgmCountText"></span>
-            </div>
+        <div class="vm-bgm-bar">
+          <label class="vm-field vm-field-grow">
+            <span>背景音乐（驱动节奏与重拍共振，支持从视频中自动剥离人声提取纯伴奏）</span>
+            <select id="vm-bgm-select"></select>
+          </label>
+          <button id="vm-bgm-preview-btn" class="vm-btn vm-btn-secondary" type="button">▶ 试听 BGM</button>
+          <button id="vm-bgm-orig-btn" class="vm-btn vm-btn-ghost vm-hidden" type="button">⇄ 对比原音</button>
+          <button id="vm-bgm-separate-btn" class="vm-btn vm-btn-ghost" type="button">✂ 剥离人声</button>
+          <label class="vm-btn vm-btn-secondary vm-upload-label">
+            <span>＋ 上传音频或视频提取伴奏</span>
+            <input id="vm-bgm-upload-input" type="file" accept=".mp3,.wav,.m4a,.ogg,.flac,.aac,.mp4,.mov,.webm,.mkv,.m4v" hidden />
+          </label>
+        </div>
+        <div class="vm-bgm-options">
+          <label class="vm-check-inline">
+            <input id="vm-bgm-separate-checkbox" type="checkbox" checked />
+            <span>上传音频/视频时自动剥离人声提取纯伴奏</span>
+          </label>
+          <select id="vm-bgm-engine-select" class="vm-select-sm" title="伴奏分离引擎">
+            <option value="auto">智能引擎（极速频谱 / Demucs）</option>
+            <option value="spectral">内置极速频谱去人声（约 2 秒）</option>
+            <option value="demucs">Demucs AI 棚级分离（需安装）</option>
+          </select>
+          <span id="vm-bgm-upload-status" class="vm-muted"></span>
+        </div>
+        <audio id="vm-bgm-audio" class="vm-hidden"></audio>
 
-            <label class="upload-dropzone" id="uploadDropzone">
-              <input type="file" id="bgmFileInput" accept=".mp3,.wav,.m4a,.ogg,.flac,.aac,.mp4,.mov,.webm,.mkv,.m4v" hidden />
-              <div class="upload-icon">♪ / ✂</div>
-              <div class="upload-title">上传音乐 或 拖入视频分割纯伴奏</div>
-              <div class="upload-sub">支持音频（MP3/WAV/M4A）与视频（MP4/MOV/WebM/MKV），可自动剥离人声，提取纯伴奏后分析真实节拍</div>
-              <div class="upload-status hidden" id="uploadStatus">正在剥离人声并分析伴奏节拍…</div>
-            </label>
-
-            <div class="sep-options-bar">
-              <label class="toggle-inline">
-                <input type="checkbox" id="bgmSeparateCheckbox" checked />
-                <span>自动分割纯伴奏（去人声再分析）</span>
-              </label>
-              <select id="bgmSepEngineSelect" title="选择伴奏分离引擎">
-                <option value="auto">智能引擎（极速频谱 / Demucs）</option>
-                <option value="spectral">内置极速频谱去人声（约 2 秒）</option>
-                <option value="demucs" id="optDemucsEngine">Demucs AI 棚级分离（需安装）</option>
-              </select>
-            </div>
-
-            <div class="bgm-list" id="bgmList"></div>
-          </div>
-
-          <!-- 右侧：波形分析 + 主题方向表单 -->
-          <div class="panel">
-            <div class="panel-title-row">
-              <h3>2. 音乐节拍分析与模版设定</h3>
-              <div style="display:flex;gap:8px;flex-wrap:wrap">
-                <button class="btn btn-ghost btn-sm" id="btnCreatorPlay">▶ 试听当前音乐</button>
-                <button class="btn btn-ghost btn-sm hidden" id="btnCreatorPlayOrig">⇄ 对比原音</button>
-              </div>
-            </div>
-
-            <div class="sep-note-banner hidden" id="creatorSepBanner"></div>
-
-            <div class="waveform-card" id="creatorWaveformCard">
-              <div class="waveform-header">
-                <div>
-                  <div class="waveform-title" id="creatorBgmTitle">请选择一首音乐</div>
-                  <div class="waveform-tags" id="creatorBgmTags"></div>
-                </div>
-                <div class="waveform-stats" id="creatorBgmStats"></div>
-              </div>
-              <div class="canvas-wrap">
-                <canvas id="creatorWaveformCanvas" width="760" height="150"></canvas>
-              </div>
-              <div class="section-legend" id="creatorSectionLegend"></div>
-            </div>
-
-            <form class="form-stack" id="createTemplateForm">
-              <div class="form-group">
-                <label for="topicDirectionInput">这类模版想做什么方向的主题？</label>
-                <input
-                  id="topicDirectionInput"
-                  type="text"
-                  placeholder="例如：硬核 AI 算法原理拆解 / 历史哲学故事 / 金融与心理学现象科普"
-                  required
-                />
-                <div class="chip-row">
-                  <button type="button" class="chip" data-fill-direction="AI 大模型与科技原理拆解">AI 与科技原理</button>
-                  <button type="button" class="chip" data-fill-direction="历史人物、哲学思想与人文脉络">历史与哲学</button>
-                  <button type="button" class="chip" data-fill-direction="心理学效应与大脑认知科普">心理学与大脑</button>
-                  <button type="button" class="chip" data-fill-direction="数学直觉、几何之美与物理定律">数学与物理</button>
-                </div>
-              </div>
-
-              <div class="form-row-3">
-                <div class="form-group">
-                  <label for="templateNameInput">模版名称（可选，留空由 AI 命名）</label>
-                  <input id="templateNameInput" type="text" placeholder="例如：赛博卡点 · 科技拆解" />
-                </div>
-                <div class="form-group">
-                  <label for="templateScenesSelect">镜头段落数</label>
-                  <select id="templateScenesSelect">
-                    <option value="">自动按音乐结构划分（约每 12 秒 1 幕）</option>
-                    <option value="4">4 幕（紧凑短片）</option>
-                    <option value="6">6 幕（标准节奏）</option>
-                    <option value="8">8 幕（快节奏 1.5 分钟）</option>
-                    <option value="10">10 幕（2 分钟长曲快剪）</option>
-                    <option value="12">12 幕（2.5-3 分钟长曲快剪）</option>
-                  </select>
-                </div>
-                <div class="form-group">
-                  <label for="templateLangSelect">默认语言</label>
-                  <select id="templateLangSelect">
-                    <option value="zh-CN">中文（普通话）</option>
-                    <option value="en-US">English (US)</option>
-                  </select>
-                </div>
-              </div>
-
-              <div class="form-group">
-                <label>默认视觉风格（可自由选择，或由音乐/参考视频动态匹配）</label>
-                <div class="theme-picker" id="creatorThemePicker"></div>
-              </div>
-
-              <div class="form-actions">
-                <button type="submit" class="btn btn-gold btn-lg" id="btnCreateTemplate">
-                  ✦ AI 分析音乐并生成模版
-                </button>
-                <span class="muted-sm" id="createTemplateHint">生成的模版将保存在本地，之后可无限次复用</span>
-              </div>
-            </form>
-          </div>
+        <div class="vm-actions">
+          <button id="vm-generate-script-btn" class="vm-btn vm-btn-primary vm-btn-lg" type="button">
+            ✦ 第一步：让 AI 生成初版视频脚本（推荐）
+          </button>
+          <button id="vm-direct-plan-btn" class="vm-btn vm-btn-secondary" type="button">
+            已有完整文案：直接生成分段导演总纲
+          </button>
         </div>
       </section>
 
-      <!-- 2.5 从参考视频拆解模版 + Skill（声音 + 剪辑 + 绘画技法） -->
-      <section class="view" id="view-extractor">
-        <div class="section-header">
-          <div>
-            <div class="eyebrow">VIDEO REVERSE-ENGINEERING · AUDIO + EDITING + DRAWING CRAFT</div>
-            <h2>从参考视频提取「模版 + 绘画与剪辑 Skill」</h2>
-            <p class="muted">
-              上传一条你喜欢的参考视频，或粘贴视频链接。AI 会同时拆解它的<strong>音轨节拍、真实切镜点、配色板与画面绘画技法（线条密度、留白、分层画法、动效规律）</strong>，
-              一次性生成可复用的「视频模版」和标准 <code>SKILL.md</code> 技能文件。
-            </p>
+      <!-- Step 2: AI 视频脚本审查与多轮对话修改工坊 -->
+      <section id="vm-script-workshop-panel" class="vm-card vm-hidden">
+        <div class="vm-step-head">
+          <span class="vm-step-num">02</span>
+          <div style="flex:1;">
+            <h2>脚本人工审查与 AI 对话打磨</h2>
+            <p class="vm-muted">审阅 AI 生成的视频脚本，随时在右侧对话提出修改意见（改例子、调节奏、换语气、增删段落），也可直接编辑左侧正文；满意后点击确认再生成视频。</p>
           </div>
+          <span id="vm-script-version-badge" class="vm-badge vm-badge-generating">v1 · 审查中</span>
         </div>
 
-        <div class="creator-layout">
-          <div class="panel">
-            <div class="panel-title-row">
-              <h3>1. 提供参考视频</h3>
-              <div class="mode-switch">
-                <button type="button" class="mode-btn active" data-extract-mode="upload">上传本地视频</button>
-                <button type="button" class="mode-btn" data-extract-mode="url">粘贴视频链接</button>
-              </div>
+        <div class="vm-script-split">
+          <div class="vm-script-editor-col">
+            <div id="vm-script-meta" class="vm-script-meta"></div>
+            <div id="vm-script-sections" class="vm-script-sections"></div>
+            <div class="vm-actions">
+              <button id="vm-script-save-btn" class="vm-btn vm-btn-secondary" type="button">保存手工修改</button>
+              <button id="vm-script-approve-btn" class="vm-btn vm-btn-primary vm-btn-lg" type="button">
+                ✓ 确认脚本无误，生成分段导演总纲 →
+              </button>
             </div>
-
-            <form id="extractVideoForm" class="form-stack">
-              <div id="extractUploadBox">
-                <label class="upload-dropzone" id="videoDropzone">
-                  <input type="file" id="videoFileInput" accept=".mp4,.mov,.webm,.mkv,.m4v" hidden />
-                  <div class="upload-icon">▣</div>
-                  <div class="upload-title" id="videoFileLabel">点击或拖拽上传参考视频</div>
-                  <div class="upload-sub">支持 MP4 / MOV / WebM / MKV（最大 160MB），也可直接上传本项目 remotion/out 里的样片测试</div>
-                </label>
-              </div>
-
-              <div id="extractUrlBox" class="hidden">
-                <div class="form-group">
-                  <label for="videoUrlInput">参考视频链接（支持 B站 / YouTube / 直链 MP4）</label>
-                  <input id="videoUrlInput" type="text" placeholder="https://www.bilibili.com/video/... 或 https://.../demo.mp4" />
-                  <div class="muted-sm" id="ytDlpHint">检测链接解析环境…</div>
-                </div>
-              </div>
-
-              <div class="form-group">
-                <label for="extractNotesInput">想重点学习它的哪些画面创作 / 绘画技术或风格？（可选）</label>
-                <input
-                  id="extractNotesInput"
-                  type="text"
-                  placeholder="例如：重点学习它的极简线条手绘感、高留白构图，以及踩着鼓点切镜的节奏"
-                />
-                <div class="chip-row">
-                  <button type="button" class="chip" data-fill-notes="重点学习它的极简手绘线条、大面积留白和渐进描边动画">手绘线条 + 高留白</button>
-                  <button type="button" class="chip" data-fill-notes="重点学习它的水彩晕染层次、暗黑电影光影和舒缓叙事构图">涂抹绘画 + 电影光影</button>
-                  <button type="button" class="chip" data-fill-notes="重点学习它的动态信息图节点连线、高密度快剪与强鼓点卡点">动态信息图 + 快剪卡点</button>
-                </div>
-              </div>
-
-              <div class="form-row-3">
-                <div class="form-group">
-                  <label for="extractTitleInput">产物名称（可选）</label>
-                  <input id="extractTitleInput" type="text" placeholder="留空自动命名" />
-                </div>
-                <div class="form-group">
-                  <label for="extractBgmSelect">模版背景音乐处理</label>
-                  <select id="extractBgmSelect">
-                    <option value="">默认：直接使用原视频提取音轨</option>
-                  </select>
-                </div>
-                <div class="form-group">
-                  <label for="extractScenesSelect">拆分幕数</label>
-                  <select id="extractScenesSelect">
-                    <option value="">自动按原片节奏划分</option>
-                    <option value="4">4 幕</option>
-                    <option value="5">5 幕</option>
-                    <option value="6">6 幕</option>
-                  </select>
-                </div>
-              </div>
-
-              <div class="form-group">
-                <label>模版视觉风格（默认「智能动态匹配」，自动跟随参考视频色板；也可手动指定）</label>
-                <div class="theme-picker" id="extractorThemePicker"></div>
-              </div>
-
-              <div class="form-actions">
-                <button type="submit" class="btn btn-gold btn-lg" id="btnExtractVideo">
-                  ✦ 拆解视频：生成模版 + 绘画 Skill
-                </button>
-                <span class="muted-sm" id="extractStatusText">同时提取音轨节拍、切镜节奏、配色板与绘画技法</span>
-              </div>
-            </form>
           </div>
 
-          <!-- 右侧：实时拆解结果面板 -->
-          <div class="panel" id="extractResultPanel">
-            <div class="empty-state" id="extractResultEmpty" style="padding:48px 20px;border:none;background:transparent">
-              <div class="empty-icon">✦</div>
-              <h3>拆解结果将在这里呈现</h3>
-              <p class="muted">上传参考视频或粘贴链接后，这里会展示抽帧画面、主色板、切镜与节拍重合度、学到的 SVG 绘画技法，以及可直接下载的 <code>SKILL.md</code>。</p>
-            </div>
-
-            <div id="extractResultBody" class="hidden">
-              <div class="panel-title-row">
-                <div>
-                  <div class="eyebrow">EXTRACTION COMPLETE</div>
-                  <h3 id="exResTitle">拆解结果</h3>
-                </div>
-                <div style="display:flex;gap:8px;flex-wrap:wrap">
-                  <a class="btn btn-ghost btn-sm" id="exResDownloadSkill" download>↓ 下载 SKILL.md</a>
-                  <button class="btn btn-gold btn-sm" id="exResEnterWorkspace">立即用此模版创作 →</button>
-                </div>
-              </div>
-
-              <div class="keyframes-grid" id="exResKeyframes"></div>
-              <div class="palette-row" id="exResPalette"></div>
-              <div class="card-stats" id="exResStats" style="margin:12px 0"></div>
-
-              <div class="craft-box" id="exResCraftBox"></div>
+          <div class="vm-script-chat-col">
+            <div class="vm-chat-header">✦ 与 AI 编剧多轮对话修改脚本</div>
+            <div id="vm-script-chat-history" class="vm-chat-history"></div>
+            <div class="vm-chat-composer">
+              <textarea id="vm-script-chat-input" rows="2" placeholder="例如：第二段太学术了，换成生活化的比喻；整体再紧凑 10 秒；结尾加一个反问句…"></textarea>
+              <button id="vm-script-chat-send-btn" class="vm-btn vm-btn-primary" type="button">发送修改意见</button>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- 2.8 Skill 技能库 -->
-      <section class="view" id="view-skills">
-        <div class="section-header">
+      <!-- Step 3: 全局艺术总纲与分段导演微调 -->
+      <section id="vm-plan-panel" class="vm-card vm-hidden">
+        <div class="vm-step-head">
+          <span class="vm-step-num">03</span>
           <div>
-            <div class="eyebrow">REUSABLE DRAWING &amp; PACING SKILLS</div>
-            <h2>Skill 技能库（标准 SKILL.md）</h2>
-            <p class="muted">从参考视频提炼出的画面创作技法、构图留白与剪辑卡点规范。可在「模版创作台」自由挂载到任意模版，也可下载给其他 AI Agent 使用。</p>
+            <h2>全局艺术总纲与分段视觉创意微调</h2>
+            <p class="vm-muted">每段已分配全片互斥的视觉隐喻与构图骨架，可微调后再启动逐段原生 Remotion 代码生成。</p>
           </div>
-          <button class="btn btn-gold btn-sm" id="btnSkillsToExtractor">＋ 从参考视频提取新 Skill</button>
         </div>
-        <div class="skills-grid" id="skillsGrid"></div>
-      </section>
-
-      <!-- 3. 模版创作台（进入模版直接填主题出片） -->
-      <section class="view" id="view-workspace">
-        <div id="workspaceEmpty" class="empty-state">
-          <div class="empty-icon">◈</div>
-          <h3>还没有选定模版</h3>
-          <p class="muted">请先在「模版库」点选一个音乐模版，或去「用音乐做模版」创建一个新模版。</p>
-          <button class="btn btn-gold" id="btnEmptyToGallery">去模版库选择</button>
-        </div>
-
-        <div id="workspaceActive" class="hidden">
-          <div class="workspace-header">
-            <div>
-              <div class="eyebrow" id="wsCategory">MUSIC TEMPLATE WORKSPACE</div>
-              <h2 id="wsTitle">模版名称</h2>
-              <p class="muted" id="wsDescription"></p>
-            </div>
-            <div class="workspace-header-actions">
-              <button class="btn btn-ghost" id="btnWsPlay">▶ 试听模版 BGM</button>
-              <button class="btn btn-ghost" id="btnWsBack">← 切换模版</button>
-            </div>
-          </div>
-
-          <!-- 锁定模版的波形与节拍槽位 -->
-          <div class="panel workspace-music-panel">
-            <div class="panel-title-row">
-              <h3>已锁定的音乐节拍结构（无需再与 AI 沟通节奏与画风）</h3>
-              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-                <div class="waveform-stats" id="wsBgmStats"></div>
-                <div class="inline-swap">
-                  <select id="wsSwapBgmSelect" title="一键替换为免版权或其他 BGM，保留原有画风与 Skill"></select>
-                  <button type="button" class="btn btn-ghost btn-sm" id="btnWsSwapBgm">替换 BGM</button>
-                </div>
-              </div>
-            </div>
-            <div class="canvas-wrap">
-              <canvas id="wsWaveformCanvas" width="1080" height="130"></canvas>
-            </div>
-            <div class="slots-strip" id="wsSlotsStrip"></div>
-          </div>
-
-          <!-- 直接填主题出片表单 -->
-          <div class="panel generate-panel">
-            <form id="generateForm">
-              <div class="form-group" style="margin-bottom:18px">
-                <label>选择视频动画视觉风格（可随时自由切换「黑金电影 / 科技蓝青 / 暖纸报刊 / 霓虹 / 极简白」，或选「智能动态匹配」）：</label>
-                <div class="theme-picker" id="wsThemePicker"></div>
-              </div>
-
-              <div class="generate-main-row">
-                <div class="form-group flex-1">
-                  <label for="newTopicInput">输入你想做的新视频主题，直接按上方音乐节拍出片：</label>
-                  <input
-                    id="newTopicInput"
-                    type="text"
-                    class="input-hero"
-                    placeholder="例如：用通俗语言解释为什么 Transformer 能理解上下文 / 为什么多巴胺让人上瘾"
-                    required
-                  />
-                </div>
-                <button type="submit" class="btn btn-gold btn-xl" id="btnGenerateVideo">
-                  ▶ 按此模版直接生成
-                </button>
-              </div>
-
-              <div class="generate-sub-row">
-                <div class="chip-row">
-                  <span class="muted-sm">试试这些主题：</span>
-                  <button type="button" class="chip" data-fill-topic="用通俗语言解释 RAG 为什么能减少大模型幻觉">RAG 减少幻觉</button>
-                  <button type="button" class="chip" data-fill-topic="为什么量子纠缠看起来像超光速却不能传信息">量子纠缠直觉</button>
-                  <button type="button" class="chip" data-fill-topic="用三分钟讲懂什么是复利与指数增长">复利与指数增长</button>
-                  <button type="button" class="chip" data-fill-topic="道德经里的无为而治到底在讲什么">无为而治</button>
-                </div>
-
-                <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
-                  <div class="inline-skill-pick">
-                    <label for="wsSkillSelect" class="muted-sm">挂载 Skill：</label>
-                    <select id="wsSkillSelect"></select>
-                  </div>
-                  <label class="toggle-inline" title="仅生成分镜、配音与强拍对齐时间轴，跳过耗时的 Remotion 视频渲染，便于几秒内快速验证卡点">
-                    <input type="checkbox" id="skipRenderCheckbox" />
-                    <span>快速预览模式（跳过 MP4 渲染）</span>
-                  </label>
-                </div>
-              </div>
-            </form>
-          </div>
-
-          <!-- 实时生成进度 & 成片播放区 -->
-          <div class="panel hidden" id="jobMonitorPanel">
-            <div class="panel-title-row">
-              <h3 id="jobMonitorTitle">正在生成视频…</h3>
-              <span class="status-badge" id="jobStatusBadge">进行中</span>
-            </div>
-
-            <div class="progress-track">
-              <div class="progress-fill" id="jobProgressFill" style="width: 0%"></div>
-            </div>
-            <div class="progress-meta">
-              <span id="jobProgressMsg">准备中…</span>
-              <span id="jobProgressPct">0%</span>
-            </div>
-
-            <div class="result-grid hidden" id="jobResultArea">
-              <div class="video-stage hidden" id="jobVideoStage">
-                <video id="jobVideoPlayer" controls playsinline></video>
-                <div class="video-actions">
-                  <div class="muted-sm" id="jobVideoMeta"></div>
-                  <a class="btn btn-gold btn-sm" id="jobDownloadLink" download>↓ 下载 1080p MP4</a>
-                </div>
-              </div>
-              <div class="scenes-timeline" id="jobScenesList"></div>
-            </div>
-
-            <details class="log-drawer" open>
-              <summary>实时管线日志</summary>
-              <div class="log-list" id="jobLogsList"></div>
-            </details>
-          </div>
+        <div id="vm-art-bible-card" class="vm-bible-card"></div>
+        <div id="vm-segments-editor" class="vm-segments-editor"></div>
+        <div class="vm-actions">
+          <button id="vm-start-generate-btn" class="vm-btn vm-btn-primary vm-btn-lg" type="button">
+            ▶ 启动逐段原创代码生成与四重门禁质检
+          </button>
         </div>
       </section>
 
-      <!-- 4. 生成记录 -->
-      <section class="view" id="view-history">
-        <div class="section-header">
+      <!-- Step 4: 实时分段进度看板 -->
+      <section id="vm-progress-panel" class="vm-card vm-hidden">
+        <div class="vm-step-head">
+          <span class="vm-step-num">04</span>
           <div>
-            <div class="eyebrow">RENDER HISTORY</div>
-            <h2>历史生成记录与成片</h2>
-            <p class="muted">所有通过音乐模版生成的视频与节拍分镜都会保存在本地，随时回放或下载。</p>
+            <h2>分段原生生成与门禁质检进度</h2>
+            <p id="vm-job-status-summary" class="vm-muted">准备就绪</p>
           </div>
-          <button class="btn btn-ghost btn-sm" id="btnRefreshJobs">↻ 刷新列表</button>
         </div>
-
-        <div class="history-list" id="historyList"></div>
+        <div id="vm-progress-board" class="vm-progress-board"></div>
       </section>
 
-      <!-- 5. Project IP 发布（三步工作流：导入项目 → 审校分镜 → 渲染成片） -->
-      <section class="view" id="view-project-ip" hidden>
-        <div class="section-header pi-header">
+      <!-- Step 5: 16:9 关键帧画廊与单段重生成 -->
+      <section id="vm-stills-panel" class="vm-card vm-hidden">
+        <div class="vm-step-head">
+          <span class="vm-step-num">05</span>
           <div>
-            <div class="eyebrow">PROJECT IP RELEASE · REPO TO LAUNCH VIDEO</div>
-            <h2>把开源项目变成一个 IP 的发布短片</h2>
-            <p class="muted">
-              导入本地项目仓库，AI 读出真实洞察与亮点，再按你的 IP 人设生成分镜脚本，最后渲染成带声纹口播的竖屏宣发片。
-            </p>
-          </div>
-          <div class="pi-header-actions">
-            <button type="button" class="btn btn-ghost btn-sm" id="pi-profile-manage">IP 档案管理</button>
+            <h2>分段关键帧审美预览与单段重生成</h2>
+            <p class="vm-muted">检查各段构图与留白，对任意单段不满意可输入修改意见局部重写，无需重跑整片。</p>
           </div>
         </div>
+        <div id="vm-stills-gallery" class="vm-stills-gallery"></div>
+      </section>
 
-        <ol class="pi-steps" id="pi-steps" aria-label="Project IP 三步工作流">
-          <li class="pi-step-item active" data-step="1">
-            <span class="pi-step-index">1</span>
-            <span class="pi-step-label">导入项目</span>
-          </li>
-          <li class="pi-step-item" data-step="2">
-            <span class="pi-step-index">2</span>
-            <span class="pi-step-label">审校分镜</span>
-          </li>
-          <li class="pi-step-item" data-step="3">
-            <span class="pi-step-index">3</span>
-            <span class="pi-step-label">渲染成片</span>
-          </li>
-        </ol>
-
-        <div class="pi-workflow">
-          <!-- 步骤 1：导入项目 -->
-          <div class="panel pi-panel" id="pi-step-import" data-step="1">
-            <div class="panel-title-row">
-              <div>
-                <div class="eyebrow">STEP 1 · IMPORT PROJECT</div>
-                <h3>导入项目与 IP 人设</h3>
-              </div>
-              <span class="muted-sm" id="pi-import-hint">填本机仓库绝对路径，或先把仓库拖到素材区</span>
-            </div>
-
-            <div class="pi-form-row">
-              <div class="form-group pi-path-group">
-                <label for="pi-repo-path">项目仓库路径</label>
-                <input
-                  id="pi-repo-path"
-                  class="pi-input"
-                  type="text"
-                  placeholder="例如：/Users/you/projects/my-awesome-repo"
-                  autocomplete="off"
-                  spellcheck="false"
-                />
-                <div class="muted-sm" id="pi-repo-path-tip">仅读取本机已有仓库目录，不会上传或修改任何代码文件。</div>
-              </div>
-              <div class="pi-form-actions">
-                <button type="button" class="btn btn-gold pi-primary" id="pi-analyze">✦ 分析项目</button>
-              </div>
-            </div>
-
-            <div class="pi-drop-row">
-              <!-- 拖放区：点击与 dragover/drop 由 app.js 绑定（不发请求，仅做本地文件收集） -->
-              <div class="pi-dropzone upload-dropzone" id="pi-asset-drop" tabindex="0" role="button" aria-label="点击选择或拖入项目素材">
-                <input
-                  type="file"
-                  id="pi-asset-input"
-                  class="pi-file-input"
-                  multiple
-                  hidden
-                  accept=".png,.jpg,.jpeg,.webp,.gif,.svg,.mp4,.mov,.webm,.mp3,.wav,.m4a,.pdf"
-                />
-                <div class="upload-icon">▣</div>
-                <div class="upload-title" id="pi-asset-drop-title">点击选择素材，或把截图 / 演示视频拖到这里</div>
-                <div class="upload-sub">支持 PNG / JPG / WEBP / MP4 / WEBM / MP3 / WAV，单文件不超过 5MB，最多 5 个</div>
-              </div>
-              <ul class="pi-asset-list" id="pi-asset-list" aria-live="polite"></ul>
-              <div class="pi-asset-empty empty-state" id="pi-asset-empty">
-                <h3>还没有素材</h3>
-                <p class="muted">拖入截图或演示视频，分镜里会优先用这些真实画面素材。</p>
-              </div>
-            </div>
-
-            <div class="pi-form-row">
-              <div class="form-group">
-                <label for="pi-profile-select">选用 IP 档案（人设 + 声纹）</label>
-                <select id="pi-profile-select" class="pi-select"></select>
-                <div class="muted-sm" id="pi-profile-hint">还没有 IP 档案？点右上角「IP 声纹库」创建人设并克隆声音。</div>
-              </div>
-            </div>
-
-            <div class="pi-analysis" id="pi-analysis">
-              <div class="pi-analysis-empty" id="pi-analysis-empty">
-                <div class="empty-icon">◈</div>
-                <h3>项目洞察会显示在这里</h3>
-                <p class="muted">分析完成后，这里会呈现项目定位、技术亮点、目标人群与可用的画面素材。</p>
-              </div>
-              <div class="pi-analysis-body hidden" id="pi-analysis-body">
-                <div class="pi-analysis-summary" id="pi-analysis-summary"></div>
-                <div class="pi-analysis-tags" id="pi-analysis-tags"></div>
-                <ul class="pi-analysis-highlights" id="pi-analysis-highlights"></ul>
-              </div>
-            </div>
+      <!-- Step 6: 成片播放下载与历史任务 -->
+      <section id="vm-video-panel" class="vm-card">
+        <div class="vm-step-head">
+          <span class="vm-step-num">06</span>
+          <div>
+            <h2>成片预览、导出与历史任务</h2>
+            <p class="vm-muted">渲染完成后可直接预览与下载高清 1080p MP4，或一键回看历史分段创作记录。</p>
           </div>
-
-          <!-- 步骤 2：审校分镜 -->
-          <div class="panel pi-panel" id="pi-step-scenes" data-step="2">
-            <div class="panel-title-row">
-              <div>
-                <div class="eyebrow">STEP 2 · REVIEW STORYBOARD</div>
-                <h3>审校分镜脚本</h3>
-              </div>
-              <button type="button" class="btn btn-ghost btn-sm" id="pi-regen-plan">↻ 重新生成分镜</button>
-            </div>
-
-            <div class="pi-options-row">
-              <div class="form-group pi-option">
-                <label for="pi-aspect">画面比例</label>
-                <select id="pi-aspect" class="pi-select">
-                  <option value="9:16" selected>9:16 · 竖屏（抖音 / 视频号 / Shorts）</option>
-                  <option value="16:9">16:9 · 横屏（B站 / YouTube）</option>
-                  <option value="1:1">1:1 · 方图</option>
-                </select>
-              </div>
-              <div class="form-group pi-option">
-                <label for="pi-duration">目标时长</label>
-                <select id="pi-duration" class="pi-select">
-                  <option value="15s">15s · 极速钩子</option>
-                  <option value="30s" selected>30s · 标准宣发</option>
-                  <option value="45s">45s · 讲透亮点</option>
-                  <option value="60s">60s · 深度拆解</option>
-                </select>
-              </div>
-              <div class="pi-option-action">
-                <button type="button" class="btn btn-gold pi-primary" id="pi-gen-plan">✦ 生成分镜方案</button>
-              </div>
-            </div>
-
-            <div class="pi-status-line" id="pi-plan-status" aria-live="polite"></div>
-
-            <div class="pi-scenes-list" id="pi-scenes"></div>
-            <div class="pi-scenes-empty empty-state" id="pi-scenes-empty">
-              <div class="empty-icon">✦</div>
-              <h3>还没有分镜</h3>
-              <p class="muted">先在上面选好比例与时长，点「生成分镜方案」，每一幕的文案、画面与素材都能在这里逐条审校。</p>
-            </div>
+        </div>
+        <div id="vm-video-stage" class="vm-video-stage vm-hidden">
+          <video id="vm-video-player" controls playsinline></video>
+          <div class="vm-actions">
+            <button id="vm-render-btn" class="vm-btn vm-btn-secondary" type="button">重新渲染 MP4</button>
+            <a id="vm-video-download" class="vm-btn vm-btn-primary" href="#" download>下载成片 MP4</a>
           </div>
-
-          <!-- 步骤 3：渲染成片 -->
-          <div class="panel pi-panel" id="pi-step-render" data-step="3">
-            <div class="panel-title-row">
-              <div>
-                <div class="eyebrow">STEP 3 · RENDER &amp; PUBLISH</div>
-                <h3>渲染成片并导出</h3>
-              </div>
-              <span class="status-badge" id="pi-render-badge">待渲染</span>
-            </div>
-
-            <div class="pi-render-options">
-              <label class="toggle-inline pi-toggle">
-                <input type="checkbox" id="pi-bgm-toggle" checked />
-                <span>启用背景音乐（BGM 自动压低，突出 IP 口播）</span>
-              </label>
-              <button type="button" class="btn btn-gold btn-lg pi-primary" id="pi-start-render">▶ 渲染成片</button>
-            </div>
-
-            <div class="pi-progress" id="pi-progress" aria-live="polite">
-              <div class="pi-progress-bar">
-                <div class="pi-progress-fill" id="pi-progress-fill" style="width: 0%"></div>
-              </div>
-              <div class="pi-progress-meta">
-                <span class="pi-progress-stage" id="pi-progress-stage">等待开始</span>
-                <span class="pi-progress-pct" id="pi-progress-pct">0%</span>
-              </div>
-              <div class="pi-progress-stages" id="pi-progress-stages">
-                <span class="pi-progress-step" data-stage="analyze">分析项目</span>
-                <span class="pi-progress-step" data-stage="script">生成分镜</span>
-                <span class="pi-progress-step" data-stage="voice">合成配音</span>
-                <span class="pi-progress-step" data-stage="render">渲染成片</span>
-              </div>
-            </div>
-
-            <div class="pi-result hidden" id="pi-result">
-              <div class="pi-result-video">
-                <video id="pi-video" controls playsinline></video>
-              </div>
-              <div class="pi-result-actions">
-                <div class="muted-sm" id="pi-result-meta"></div>
-                <a class="btn btn-gold btn-sm" id="pi-download" download>↓ 下载成片 MP4</a>
-              </div>
-            </div>
-          </div>
+        </div>
+        <div class="vm-subblock">
+          <div class="vm-subblock-title">历史创作任务</div>
+          <div id="vm-jobs-history" class="vm-jobs-history"></div>
         </div>
       </section>
     </main>
   </div>
 
-  <!-- 全局隐藏音频播放器（用于试听 BGM 并驱动波形游标） -->
-  <audio id="globalAudio" preload="metadata"></audio>
-  <div class="toast-container" id="toastContainer"></div>
-
-  <!-- IP 档案弹窗：人设字段 / 头像 / 干声克隆 / 试听 / 档案列表 -->
-  <div class="pi-modal-backdrop" id="ip-profile-modal" hidden role="dialog" aria-modal="true" aria-labelledby="ip-profile-modal-title">
-    <div class="pi-modal">
-      <div class="pi-modal-head">
+  <!-- API Key 配置弹窗 -->
+  <div id="vm-apikey-modal" class="vm-modal-backdrop vm-hidden" role="dialog" aria-modal="true" aria-labelledby="vm-apikey-modal-title">
+    <div class="vm-modal vm-modal-lg">
+      <div class="vm-modal-head">
         <div>
-          <div class="eyebrow">IP VOICE &amp; PERSONA LIBRARY</div>
-          <h3 id="ip-profile-modal-title">IP 声纹库</h3>
+          <h3 id="vm-apikey-modal-title">配置模型 API Key</h3>
+          <p class="vm-muted">点选常用 AI 平台即可自动填好接口地址与推荐模型，只需粘贴 API Key；保存后立即生效，接口绝不回传明文。</p>
         </div>
-        <button type="button" class="btn btn-ghost btn-sm" id="ip-profile-modal-close" aria-label="关闭 IP 声纹库">✕ 关闭</button>
+        <button id="vm-apikey-close-btn" class="vm-btn vm-btn-ghost" type="button" aria-label="关闭">✕</button>
       </div>
 
-      <div class="pi-modal-body">
-        <!-- 档案列表 -->
-        <aside class="pi-profile-list-col">
-          <div class="panel-title-row">
-            <h4>已保存的 IP 档案</h4>
-            <button type="button" class="btn btn-ghost btn-sm" id="ip-profile-new">＋ 新建档案</button>
-          </div>
-          <div class="pi-profile-list" id="ip-profile-list"></div>
-          <div class="empty-state pi-profile-empty" id="ip-profile-empty">
-            <h3>还没有 IP 档案</h3>
-            <p class="muted">填好右边的人设字段并保存，就能在 Project IP 流程里直接选用。</p>
-          </div>
-        </aside>
+      <div id="vm-apikey-modal-status" class="vm-badge vm-badge-queued" style="margin-bottom:14px;">状态读取中…</div>
 
-        <!-- 档案表单 -->
-        <div class="pi-profile-form-col">
-          <div class="pi-profile-form-head">
-            <h4 id="ip-profile-form-title">新建 IP 档案</h4>
-            <span class="pill pill-muted" id="ip-profile-current-id">未保存</span>
-          </div>
+      <div class="vm-field">
+        <span>1. 选择 AI 服务商（自动填入官方接口地址）</span>
+        <div id="vm-provider-grid" class="vm-provider-grid"></div>
+      </div>
 
-          <div class="pi-form-grid">
-            <div class="form-group">
-              <label for="ip-profile-display-name">IP 名称（display_name）</label>
-              <input id="ip-profile-display-name" class="pi-input" type="text" placeholder="例如：老周聊开源" maxlength="40" />
-              <div class="pi-field-error" id="ip-profile-display-name-error"></div>
-            </div>
-            <div class="form-group">
-              <label for="ip-profile-handle">账号名（handle）</label>
-              <input id="ip-profile-handle" class="pi-input" type="text" placeholder="例如：@laozhou_oss" maxlength="40" />
-              <div class="pi-field-error" id="ip-profile-handle-error"></div>
-            </div>
-            <div class="form-group pi-form-span-2">
-              <label for="ip-profile-tagline">一句话定位（tagline）</label>
-              <input id="ip-profile-tagline" class="pi-input" type="text" placeholder="例如：用 30 秒讲清一个开源项目值不值得用" maxlength="80" />
-              <div class="pi-field-error" id="ip-profile-tagline-error"></div>
-            </div>
-            <div class="form-group pi-form-span-2">
-              <label for="ip-profile-catchphrase">口头禅（catchphrase）</label>
-              <input id="ip-profile-catchphrase" class="pi-input" type="text" placeholder="例如：这个项目，我先替你们用过一遍了" maxlength="80" />
-              <div class="pi-field-error" id="ip-profile-catchphrase-error"></div>
-            </div>
-            <div class="form-group">
-              <label for="ip-profile-cta">结尾行动号召（cta）</label>
-              <input id="ip-profile-cta" class="pi-input" type="text" placeholder="例如：仓库链接在简介，先 star 再慢慢看" maxlength="80" />
-              <div class="pi-field-error" id="ip-profile-cta-error"></div>
-            </div>
-            <div class="form-group">
-              <label for="ip-profile-accent-color">主色（accent_color）</label>
-              <div class="pi-color-row">
-                <input id="ip-profile-accent-color" class="pi-input pi-color-input" type="text" placeholder="#4FD1C5" value="#4FD1C5" maxlength="7" spellcheck="false" />
-                <input id="ip-profile-accent-color-picker" class="pi-color-picker" type="color" value="#4fd1c5" aria-label="选择主色" />
-              </div>
-              <div class="pi-field-error" id="ip-profile-accent-color-error"></div>
-            </div>
-          </div>
+      <label class="vm-field">
+        <span id="vm-apikey-label">2. 输入 API Key</span>
+        <div class="vm-input-row">
+          <input id="vm-apikey-input" type="password" autocomplete="new-password" data-lpignore="true" placeholder="sk-..." />
+          <button id="vm-apikey-toggle-btn" class="vm-btn vm-btn-ghost" type="button">显示</button>
+        </div>
+      </label>
 
-          <div class="pi-asset-upload-row">
-            <div class="pi-avatar-block">
-              <div class="pi-avatar-preview" id="ip-profile-avatar-preview">
-                <img id="ip-profile-avatar-img" class="pi-avatar-img" alt="IP 头像预览" hidden />
-                <span class="pi-avatar-placeholder" id="ip-profile-avatar-placeholder">头像</span>
-              </div>
-              <input
-                type="file"
-                id="ip-profile-avatar-input"
-                class="pi-file-input"
-                hidden
-                accept=".png,.jpg,.jpeg,.webp"
-              />
-              <button type="button" class="btn btn-ghost btn-sm pi-upload-btn" id="ip-profile-avatar-btn">上传头像（≤5MB）</button>
-              <div class="pi-field-error" id="ip-profile-avatar-error"></div>
-            </div>
+      <div class="vm-field">
+        <span>3. 选择模型（可直接点击切换，或手动输入）</span>
+        <div id="vm-model-chips" class="vm-model-chips"></div>
+        <input id="vm-model-input" type="text" placeholder="deepseek-chat" />
+      </div>
 
-            <div class="pi-voice-upload-block">
-              <label for="ip-profile-voice-sample-input">上传干声样本（用于克隆声纹）</label>
-              <input
-                type="file"
-                id="ip-profile-voice-sample-input"
-                class="pi-file-input"
-                accept=".mp3,.wav,.m4a"
-              />
-              <div class="muted-sm" id="ip-profile-voice-sample-hint">建议 15~60 秒、无背景音乐的清晰人声，支持 MP3 / WAV / M4A。</div>
-              <div class="pi-voice-provider-row">
-                <label for="ip-profile-voice-provider">声纹服务商（provider）</label>
-                <select id="ip-profile-voice-provider" class="pi-select">
-                  <option value="fish_audio">FishAudio（需 FISH_AUDIO_API_KEY）</option>
-                  <option value="minimax">MiniMax（需 MINIMAX_API_KEY）</option>
-                  <option value="elevenlabs">ElevenLabs（需 ELEVENLABS_API_KEY）</option>
-                </select>
-              </div>
-              <button type="button" class="btn btn-gold btn-sm" id="ip-profile-clone-voice">✦ 克隆声纹</button>
-              <div class="pi-field-error" id="ip-profile-voice-error"></div>
-              <div class="pi-status-line" id="ip-profile-clone-status" aria-live="polite"></div>
-            </div>
-          </div>
+      <details id="vm-advanced-endpoint" class="vm-advanced-box">
+        <summary>高级选项：查看或自定义接口地址（Base URL，一般无需修改）</summary>
+        <label class="vm-field" style="margin-top:10px;margin-bottom:0;">
+          <span>接口地址（Base URL）</span>
+          <input id="vm-baseurl-input" type="text" placeholder="https://api.deepseek.com" />
+        </label>
+      </details>
 
-          <div class="pi-voice-preview" id="ip-profile-voice-preview">
-            <div class="pi-voice-preview-head">
-              <h4>声纹试听</h4>
-              <button type="button" class="btn btn-ghost btn-sm" id="ip-profile-preview-voice">▶ 试听当前声纹</button>
-            </div>
-            <input
-              id="ip-profile-preview-text"
-              class="pi-input"
-              type="text"
-              maxlength="500"
-              placeholder="试听台词（≤500 字），例如：这个项目，我先替你们用过一遍了"
-            />
-            <audio id="ip-profile-preview-audio" controls preload="none"></audio>
-            <div class="muted-sm" id="ip-profile-voice-state">尚未克隆声纹</div>
-          </div>
+      <div id="vm-apikey-feedback" class="vm-error-box vm-hidden" role="alert"></div>
 
-          <div class="pi-form-actions pi-profile-form-actions">
-            <button type="button" class="btn btn-gold" id="ip-profile-save">保存档案</button>
-            <button type="button" class="btn btn-ghost" id="ip-profile-reset">清空表单</button>
-            <button type="button" class="btn btn-danger-ghost" id="ip-profile-delete" hidden>删除此档案</button>
-            <span class="muted-sm" id="ip-profile-save-hint"></span>
-          </div>
+      <div class="vm-actions" style="justify-content:space-between;">
+        <button id="vm-apikey-clear-btn" class="vm-btn vm-btn-ghost" type="button">清除已保存密钥</button>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;">
+          <button id="vm-apikey-test-btn" class="vm-btn vm-btn-secondary" type="button">测试连通性</button>
+          <button id="vm-apikey-cancel-btn" class="vm-btn vm-btn-secondary" type="button">取消</button>
+          <button id="vm-apikey-save-btn" class="vm-btn vm-btn-primary" type="button">保存并生效</button>
         </div>
       </div>
     </div>
   </div>
 
-  <script src="/static/app.js?v=4"></script>
+  <script src="/static/vm_api.js?v=11"></script>
+  <script src="/static/vm_views.js?v=11"></script>
+  <script src="/static/app.js?v=11"></script>
 </body>
 </html>

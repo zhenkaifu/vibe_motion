@@ -1,146 +1,151 @@
+#!/usr/bin/env python3
+"""Phase 1 全局艺术总纲、分段导演规划与跨段隐喻互斥校验单元测试。"""
+from __future__ import annotations
+
+import json
+import os
 from pathlib import Path
+import sys
 import unittest
-import wave
+from unittest.mock import patch
 
-from pipeline.director import build_director_plan, clean_display, group_cues, verify_director_plan
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-
-class DirectorTests(unittest.TestCase):
-    def test_sentence_boundaries_inside_one_subtitle_cue(self):
-        words = [
-            {"text": "先打比方。", "startFrame": 10, "endFrame": 35},
-            {"text": "闭卷依靠记忆；", "startFrame": 40, "endFrame": 115},
-            {"text": "开卷先查资料。", "startFrame": 120, "endFrame": 210},
-            {"text": "所以更容易核对。", "startFrame": 215, "endFrame": 285},
-        ]
-        cues = [{"sceneId": "scene-01", "startFrame": 10, "endFrame": 285, "words": words}]
-        groups = group_cues(cues, 30)
-        self.assertGreaterEqual(len(groups), 2)
-        self.assertEqual(groups[0][0]["startFrame"], 10)
-        self.assertTrue(all(group[-1]["words"][-1]["text"].endswith(("。", "；")) for group in groups))
-
-    def test_plan_is_contiguous_and_has_animation_events(self):
-        timeline = {
-            "metadata": {"title": "测试", "language": "zh-CN", "fps": 30, "totalFrames": 300},
-            "scenes": [{
-                "id": "scene-01", "type": "hero", "title": "测试", "subtitle": "完整句子",
-                "startFrame": 0, "durationInFrames": 300,
-                "audioStartFrame": 10, "audioEndFrame": 285,
-                "sound": {"ambience": "curious", "effects": []}, "visual": {},
-            }],
-            "subtitles": [{
-                "sceneId": "scene-01", "startFrame": 10, "endFrame": 285,
-                "words": [
-                    {"text": "第一句完整。", "startFrame": 10, "endFrame": 100},
-                    {"text": "第二句也完整。", "startFrame": 110, "endFrame": 200},
-                    {"text": "第三句收尾。", "startFrame": 210, "endFrame": 285},
-                ],
-            }],
-        }
-        plan = build_director_plan(timeline)
-        self.assertEqual(verify_director_plan(plan, timeline), [])
-        self.assertEqual(plan["shots"][-1]["startFrame"] + plan["shots"][-1]["durationInFrames"], 300)
-        self.assertNotIn("musicSections", plan)
-        self.assertTrue(all(shot["events"] for shot in plan["shots"]))
-        self.assertTrue(all(shot["text"] == clean_display(shot["text"]) for shot in plan["shots"]))
-
-    def test_animation_sfx_is_silent_before_the_event(self):
-        from pipeline.sfx_design import create_animation_sfx
-
-        plan = {
-            "metadata": {"fps": 30, "totalFrames": 60},
-            "shots": [{
-                "id": "scene-01-shot-01", "sceneId": "scene-01", "startFrame": 0,
-                "events": [{"name": "card-0", "frame": 15, "sound": "click", "intensity": 0.3, "pan": 0.0}],
-            }],
-        }
-        path = Path(__file__).parent.parent / "remotion" / "build" / "test-animation-sfx.wav"
-        try:
-            config = create_animation_sfx(plan, path)
-            self.assertEqual(config["soundCues"][0]["frame"], 15)
-            self.assertFalse(config["hasSoundscape"])
-            with wave.open(str(path), "rb") as audio:
-                self.assertEqual(audio.getnframes(), 96_000)
-                self.assertFalse(any(audio.readframes(12_000)))
-                self.assertTrue(any(audio.readframes(24_000)))
-        finally:
-            path.unlink(missing_ok=True)
+from director import (
+    build_director_plan,
+    group_shots_into_segments,
+    validate_plan_concept_uniqueness,
+    verify_director_plan,
+)
+from segment_codegen import MissingApiKeyError
 
 
-class AestheticDirectorGuardTests(unittest.TestCase):
-    def _rich_timeline(self):
-        sentences = [
-            "你有没有发现一个反常的现象。",
-            "百分之七十三的人高估了意志力。",
-            "一边靠死撑自律，另一边靠环境设计。",
-            "差距不在天赋而在反馈速度。",
-            "第一步拆解最小行动单元。",
-            "第二步把反馈压缩到十秒内。",
-            "第三步让系统自动奖励好习惯。",
-            "记住，好的机制比硬的意志更可靠。",
-        ]
-        words = []
-        cursor = 10
-        for s in sentences:
-            words.append({"text": s, "startFrame": cursor, "endFrame": cursor + 85})
-            cursor += 95
-        total = cursor + 30
-        return {
-            "metadata": {
-                "title": "自律机制美学测试", "language": "zh-CN", "fps": 30,
-                "totalFrames": total, "visualStyle": "vox_magazine",
-                "downbeatFrames": [20, 130, 240, 350, 460, 570, 680, 790],
-                "beatFrames": list(range(10, total, 32)),
-            },
-            "scenes": [{
-                "id": "scene-01", "type": "flow", "title": "习惯回路", "subtitle": "行为设计",
-                "startFrame": 0, "durationInFrames": total,
-                "audioStartFrame": 10, "audioEndFrame": total - 10,
-                "sound": {"ambience": "curious", "effects": []},
-                "visual": {"keywords": ["反馈", "自律", "机制"]},
-            }],
-            "subtitles": [{"sceneId": "scene-01", "startFrame": 10, "endFrame": total - 10, "words": words}],
-        }
-
-    def test_director_outputs_full_cinema_contract(self):
-        from pipeline.director import (
-            CAMERA_MOVES,
-            CINEMA_TRANSITIONS,
-            SHOT_ARCHETYPES,
-            validate_aesthetic_plan,
+def _make_timeline(num_shots: int, shot_sec: float = 4.5, fps: int = 30) -> dict:
+    subtitles = []
+    cursor = 0
+    dur = int(round(shot_sec * fps))
+    for i in range(num_shots):
+        subtitles.append(
+            {
+                "startFrame": cursor,
+                "endFrame": cursor + dur,
+                "text": f"第 {i + 1} 句旁白：探讨复杂系统的核心规律与演化机制。",
+                "words": [],
+            }
         )
+        cursor += dur
+    return {
+        "metadata": {
+            "fps": fps,
+            "width": 1920,
+            "height": 1080,
+            "totalFrames": cursor,
+            "language": "zh-CN",
+            "hasAudio": False,
+            "hasBgm": True,
+        },
+        "subtitles": subtitles,
+        "scenes": [],
+    }
 
-        timeline = self._rich_timeline()
-        plan = build_director_plan(timeline)
-        self.assertEqual(verify_director_plan(plan, timeline), [])
-        self.assertEqual(validate_aesthetic_plan(plan), [])
-        self.assertIn(plan["metadata"]["visualStyle"], ("vox_magazine", "apple_minimal", "black_gold_cinema", "deep_space_tech"))
 
-        for idx, shot in enumerate(plan["shots"]):
-            self.assertIn(shot["archetype"], SHOT_ARCHETYPES)
-            self.assertIn(shot["transitionIn"], CINEMA_TRANSITIONS)
-            self.assertIn(shot["cameraMove"], CAMERA_MOVES)
-            self.assertIsInstance(shot["beatAccentFrames"], list)
-            self.assertLessEqual(len(shot["beatAccentFrames"]), 3)
-            self.assertTrue(all(0 <= f < shot["durationInFrames"] for f in shot["beatAccentFrames"]))
-            if idx > 0:
-                self.assertNotEqual(shot["archetype"], plan["shots"][idx - 1]["archetype"])
+class DirectorPhase1Tests(unittest.TestCase):
+    def test_missing_api_key_raises_immediately(self) -> None:
+        tl = _make_timeline(4)
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}, clear=False), patch(
+            "segment_codegen.load_dotenv_key", return_value=""
+        ):
+            with self.assertRaises(MissingApiKeyError) as ctx:
+                build_director_plan(tl, topic="量子纠缠", visual_style="vox_magazine")
+            self.assertIn("DEEPSEEK_API_KEY", str(ctx.exception))
 
-    def test_guard_detects_adjacent_repeat_and_overlong_density(self):
-        from pipeline.director import validate_aesthetic_plan
+    def test_normal_and_long_video_segmentation_and_schema(self) -> None:
+        tl = _make_timeline(10, shot_sec=5.0)
+        concepts = [
+            ("倾斜玻璃棱镜折射三道时间光束", "非对称左偏焦点与右侧竖排留白", "光束沿贝塞尔曲线逐帧生长"),
+            ("双轨同心齿轮咬合驱动数据粒子", "上下双分屏对照构图", "齿轮弹簧咬合旋转与粒子脉冲"),
+            ("悬浮三维拓扑网格映射相位波谷", "斜向透视黄金分割构图", "网格随节拍弹性起伏"),
+            ("极简钟摆轨迹刻画收束黄金弧线", "居中大留白放射构图", "钟摆阻尼收敛落位"),
+        ]
 
-        timeline = self._rich_timeline()
-        plan = build_director_plan(timeline)
-        if len(plan["shots"]) < 2:
-            self.skipTest("镜头数不足 2")
-        plan["shots"][1]["archetype"] = plan["shots"][0]["archetype"]
-        plan["shots"][0]["visualPayload"]["headline"] = "超" * 60
-        plan["shots"][0]["beatAccentFrames"] = [1, 3, 5, 7]
-        errors = validate_aesthetic_plan(plan)
-        joined = "\n".join(errors)
-        self.assertIn("重复构图原型", joined)
-        self.assertIn("密度预算", joined)
-        self.assertIn("beatAccentFrames 过密", joined)
+        def mock_llm(_sys: str, user: str) -> str:
+            req = json.loads(user)
+            segs = []
+            for idx, s in enumerate(req["segments"]):
+                c, p, m = concepts[idx % len(concepts)]
+                segs.append(
+                    {
+                        "id": s["id"],
+                        "title": f"段落 {idx + 1}",
+                        "transitionIn": ["mask-wipe", "zoom-through", "light-sweep", "cross-slide"][idx % 4],
+                        "assignedVisualConcept": c,
+                        "assignedComposition": p,
+                        "assignedMotion": m,
+                    }
+                )
+            return json.dumps({"artBible": {"motif": "秩序与涌现"}, "segments": segs}, ensure_ascii=False)
+
+        plan = build_director_plan(
+            tl,
+            topic="复杂系统与涌现",
+            visual_style="vox_magazine",
+            job_id="job_long_01",
+            llm_client=mock_llm,
+        )
+        self.assertEqual(verify_director_plan(plan), [])
+        self.assertGreaterEqual(len(plan["segments"]), 3)
+        for seg in plan["segments"]:
+            self.assertTrue(2 <= len(seg["shots"]) <= 4)
+
+    def test_collision_detection_and_auto_resolve(self) -> None:
+        tl = _make_timeline(6, shot_sec=5.0)
+        calls = {"n": 0}
+
+        def colliding_then_fixed_llm(_sys: str, user: str) -> str:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                req = json.loads(user)
+                return json.dumps(
+                    {
+                        "artBible": {"motif": "测试"},
+                        "segments": [
+                            {
+                                "id": s["id"],
+                                "title": f"幕 {i + 1}",
+                                "transitionIn": "mask-wipe",
+                                "assignedVisualConcept": "倾斜玻璃棱镜折射时间光束",
+                                "assignedComposition": "左图右文非对称留白",
+                                "assignedMotion": "光束生长",
+                            }
+                            for i, s in enumerate(req["segments"])
+                        ],
+                    },
+                    ensure_ascii=False,
+                )
+            return json.dumps(
+                {
+                    "rewrites": [
+                        {
+                            "id": "segment_02",
+                            "assignedVisualConcept": "同心波纹干涉图谱展现概率峰谷",
+                            "assignedComposition": "对角线双焦点景深构图",
+                            "assignedMotion": "弹簧驱动波纹扩散",
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+
+        plan = build_director_plan(tl, topic="双缝干涉", visual_style="deep_space_tech", llm_client=colliding_then_fixed_llm)
+        self.assertEqual(calls["n"], 2)
+        ok, errs = validate_plan_concept_uniqueness(plan, auto_resolve=False)
+        self.assertTrue(ok, errs)
+
+    def test_group_shots_keeps_2_to_4_bounds(self) -> None:
+        shots = [{"id": f"s{i}", "startFrame": i * 120, "durationInFrames": 120, "text": "t"} for i in range(9)]
+        groups = group_shots_into_segments(shots, fps=30)
+        self.assertTrue(all(2 <= len(g) <= 4 for g in groups))
+        self.assertEqual(sum(len(g) for g in groups), 9)
 
 
 if __name__ == "__main__":

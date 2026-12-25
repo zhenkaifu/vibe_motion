@@ -485,6 +485,53 @@ def ensure_preset_bgms() -> list[dict[str, Any]]:
         del index[k]
         changed = True
 
+    # 自动扫描 uploads/ 中已存在但未登记到 index.json 的本地音频/分离伴奏（如目录迁移后找回历史分离音乐）
+    indexed_files = {
+        Path(str(v.get("path") or "")).name
+        for v in index.values()
+        if v.get("path")
+    } | {
+        Path(str(v.get("originalPath") or "")).name
+        for v in index.values()
+        if v.get("originalPath")
+    }
+    for fpath in sorted(BGM_UPLOADS_DIR.iterdir()):
+        if not fpath.is_file() or fpath.suffix.lower() not in AUDIO_EXTS:
+            continue
+        if fpath.name in indexed_files or fpath.stem.endswith("_orig"):
+            continue
+        m = re.match(r"^((?:upload|acc)-[a-zA-Z0-9]+)_(.+?)(?:_acc)?$", fpath.stem)
+        rec_id = m.group(1) if m else f"upload-{uuid.uuid4().hex[:10]}"
+        if rec_id in index:
+            continue
+        is_acc = fpath.stem.endswith("_acc")
+        raw_title = (m.group(2) if m else fpath.stem).replace("_", " ").strip()[:36] or fpath.stem[:36]
+        orig_candidate = BGM_UPLOADS_DIR / f"{fpath.stem[:-4]}_orig.wav" if is_acc else None
+        has_orig = bool(orig_candidate and orig_candidate.is_file())
+        try:
+            analysis = analyze_audio_file(fpath)
+        except Exception:
+            continue
+        index[rec_id] = {
+            "id": rec_id,
+            "title": f"{raw_title}（纯伴奏）" if is_acc and "伴奏" not in raw_title else raw_title,
+            "subtitle": f"{'已分离纯伴奏' if is_acc else '用户上传音频'} · {analysis['bpm']} BPM · {analysis['duration']}s",
+            "genre": "伴奏分离" if is_acc else "自定义上传",
+            "mood": "focused",
+            "domain": "general",
+            "color": "#4ECDC4" if is_acc else "#E3B35A",
+            "isPreset": False,
+            "isAccompaniment": is_acc,
+            "sourceType": "video" if has_orig else "audio",
+            "filename": fpath.name,
+            "path": str(fpath),
+            "originalPath": str(orig_candidate) if has_orig else None,
+            "createdAt": int(fpath.stat().st_mtime),
+            "analysis": analysis,
+        }
+        indexed_files.add(fpath.name)
+        changed = True
+
     if changed:
         _save_index(index)
 

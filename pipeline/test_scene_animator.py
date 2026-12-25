@@ -1,123 +1,207 @@
 #!/usr/bin/env python3
-"""T20a：视觉主题 Token 与结构化 visualPayload 契约单元测试。"""
+"""分段四重门禁自愈闭环与多段/单段重生成引擎单元测试。"""
 from __future__ import annotations
 
-import json
+from pathlib import Path
+import sys
+import tempfile
 import unittest
 
-from pipeline.scene_animator import (
-    ARCHETYPES,
-    MAX_HEADLINE_WEIGHT,
-    build_fallback_visual_payload,
-    generate_bespoke_shot_animations,
-    normalize_visual_payload,
-    select_shot_archetype,
-    text_weight,
-    validate_visual_payload,
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from scene_animator import (
+    compile_and_repair_segment,
+    generate_all_segments,
+    regenerate_single_segment,
 )
-from pipeline.visual_themes import (
-    CONCRETE_THEME_IDS,
-    THEME_ALIASES,
-    VALID_THEME_IDS,
-    get_theme_tokens,
-    list_visual_themes,
-    resolve_visual_style,
-)
+from segment_codegen import SegmentGenerationError
+from segment_security_gate import VisualMemoryLedger
+
+GOOD_SEG_1 = """
+import React from 'react';
+import {AbsoluteFill} from 'remotion';
+import {SPRING_CINEMA, easeSpring, beatImpulse, sanitizeSvgId} from '../../motion/primitives';
+import type {SegmentRenderProps} from '../types';
+
+export const Segment01: React.FC<SegmentRenderProps> = ({segmentFrame, fps, theme, beatAccentFrames}) => {
+  const p = easeSpring(segmentFrame, fps, SPRING_CINEMA);
+  const pulse = beatImpulse(segmentFrame, beatAccentFrames);
+  const gid = sanitizeSvgId('g1');
+  return (
+    <AbsoluteFill style={{background: theme.bg}}>
+      <svg viewBox="0 0 1920 1080" width="1920" height="1080">
+        <defs><linearGradient id={gid}><stop offset="0%" stopColor={theme.accent} /></linearGradient></defs>
+        <polygon points="960,180 1280,740 640,740" fill={`url(#${gid})`} style={{transform: `scale(${0.8 + p * 0.2 + pulse * 0.04})`}} />
+      </svg>
+    </AbsoluteFill>
+  );
+};
+export default Segment01;
+"""
+
+GOOD_SEG_2 = """
+import React from 'react';
+import {AbsoluteFill} from 'remotion';
+import {SPRING_SNAPPY, easeSpring, staggerDelay} from '../../motion/primitives';
+import type {SegmentRenderProps} from '../types';
+
+export const Segment02: React.FC<SegmentRenderProps> = ({segmentFrame, fps, theme}) => {
+  return (
+    <AbsoluteFill style={{background: theme.bg, display: 'grid', gridTemplateColumns: '1fr 1fr', perspective: 1000}}>
+      {[0, 1].map((idx) => {
+        const s = easeSpring(segmentFrame, fps, SPRING_SNAPPY, staggerDelay(idx, 6));
+        return (
+          <section key={idx} style={{transform: `translate3d(0, ${(1 - s) * 90}px, 0)`}}>
+            <h2>节点 {idx + 1}</h2>
+            <article><p>独立结构</p></article>
+          </section>
+        );
+      })}
+    </AbsoluteFill>
+  );
+};
+export default Segment02;
+"""
+
+GOOD_SEG_2_REGEN = """
+import React from 'react';
+import {AbsoluteFill} from 'remotion';
+import {SPRING_BOUNCE, easeSpring} from '../../motion/primitives';
+import type {SegmentRenderProps} from '../types';
+
+export const Segment02: React.FC<SegmentRenderProps> = ({segmentFrame, fps, theme}) => {
+  const s = easeSpring(segmentFrame, fps, SPRING_BOUNCE);
+  return (
+    <AbsoluteFill style={{background: theme.bg, display: 'flex', flexDirection: 'column', justifyContent: 'center'}}>
+      <header style={{transform: `translateX(${(1 - s) * 120}px)`}}>
+        <h1>重生成视觉</h1>
+      </header>
+      <main><ul><li>对比项 A</li><li>对比项 B</li></ul></main>
+    </AbsoluteFill>
+  );
+};
+export default Segment02;
+"""
+
+BAD_SEG_SECURITY = """
+import React from 'react';
+import {AbsoluteFill, staticFile} from 'remotion';
+import type {SegmentRenderProps} from '../types';
+export const Segment01: React.FC<SegmentRenderProps> = () => <AbsoluteFill><img src={staticFile('x.png')} /></AbsoluteFill>;
+export default Segment01;
+"""
 
 
-class VisualThemeTokenTests(unittest.TestCase):
-    def test_four_high_aesthetic_themes_exist_with_tokens(self):
-        ids = {t["id"] for t in list_visual_themes()}
-        for required in ("vox_magazine", "apple_minimal", "black_gold_cinema", "deep_space_tech"):
-            self.assertIn(required, ids)
-            tokens = get_theme_tokens(required)
-            self.assertEqual(len(tokens["meshColors"]), 4)
-            self.assertGreaterEqual(tokens["grainOpacity"], 0.0)
-            self.assertLessEqual(tokens["grainOpacity"], 0.2)
-            self.assertGreater(tokens["glassHighlight"], 0.5)
-            self.assertIn("fontDisplay", tokens["typography"])
-            self.assertGreater(tokens["contrastRatio"] if "contrastRatio" in tokens else 7.0, 4.5)
+def _sample_plan() -> dict:
+    return {
+        "metadata": {"fps": 30, "width": 1920, "height": 1080, "totalFrames": 360, "visualStyle": "vox_magazine", "jobId": "job_t"},
+        "artBible": {"themeId": "vox_magazine", "narrativeTone": "克制", "colorDirectives": "暖纸", "typographyRule": "衬线", "motionRule": "弹簧", "seed": 9},
+        "segments": [
+            {
+                "id": "segment_01",
+                "index": 0,
+                "title": "开场",
+                "startFrame": 0,
+                "durationInFrames": 180,
+                "transitionIn": "mask-wipe",
+                "assignedVisualConcept": "棱镜折射",
+                "assignedComposition": "居中几何",
+                "assignedMotion": "弹簧缩放",
+                "beatAccentFrames": [15, 60],
+                "shots": [{"id": "s1", "startOffsetFrame": 0, "durationInFrames": 180, "text": "开场"}],
+            },
+            {
+                "id": "segment_02",
+                "index": 1,
+                "title": "展开",
+                "startFrame": 180,
+                "durationInFrames": 180,
+                "transitionIn": "zoom-through",
+                "assignedVisualConcept": "双栏节点透视",
+                "assignedComposition": "双栏网格",
+                "assignedMotion": "错峰上浮",
+                "beatAccentFrames": [20, 80],
+                "shots": [{"id": "s2", "startOffsetFrame": 0, "durationInFrames": 180, "text": "展开"}],
+            },
+        ],
+    }
 
-    def test_legacy_aliases_resolve_to_canonical_themes(self):
-        for alias, target in THEME_ALIASES.items():
-            self.assertIn(alias, VALID_THEME_IDS)
-            result = resolve_visual_style(alias)
-            self.assertEqual(result["resolvedStyle"], target)
-            self.assertFalse(result["isAuto"])
 
-    def test_unknown_style_falls_back_to_auto_matching(self):
-        result = resolve_visual_style("not-a-theme", domain="technology")
-        self.assertTrue(result["isAuto"])
-        self.assertIn(result["resolvedStyle"], CONCRETE_THEME_IDS)
-        self.assertIn("themeTokens", result)
+class SceneAnimatorTests(unittest.TestCase):
+    def test_self_healing_recovers_from_security_failure(self) -> None:
+        plan = _sample_plan()
+        ledger = VisualMemoryLedger()
+        attempts = {"n": 0}
 
+        def mock_llm(_sys: str, user: str) -> str:
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                return BAD_SEG_SECURITY
+            self.assertIn("staticFile", user)
+            return GOOD_SEG_1
 
-class VisualPayloadTests(unittest.TestCase):
-    def test_all_eight_archetypes_have_valid_payloads(self):
-        text = "为什么只有 42% 的人能坚持下来？对比盲目努力，系统方法更有效。第一步拆解问题，第二步小步验证，第三步复盘迭代。本质上像水流穿过岩石。"
-        for idx, arch in enumerate(ARCHETYPES):
-            payload = build_fallback_visual_payload(arch, text, title="坚持的本质", seed_index=idx)
-            self.assertEqual(validate_visual_payload(payload, arch), [], msg=f"archetype={arch} failed")
-            self.assertLessEqual(text_weight(payload["headline"]), MAX_HEADLINE_WEIGHT + 1)
-            self.assertNotIn("ConceptPill", json.dumps(payload))
-            self.assertNotIn("<svg", json.dumps(payload).lower())
-            if arch != "visual_metaphor":
-                self.assertIsNone(payload["mediaBackdrop"])
-                self.assertEqual(payload["motif"], "")
+        with tempfile.TemporaryDirectory() as tmp:
+            res = compile_and_repair_segment(
+                plan["segments"][0],
+                plan["artBible"],
+                ledger,
+                generated_dir=Path(tmp),
+                llm_client=mock_llm,
+                run_tsc=False,
+            )
+            self.assertEqual(res["attempts"], 2)
+            self.assertTrue((Path(tmp) / "Segment_01.tsx").is_file())
 
-    def test_media_backdrop_only_allowed_on_visual_metaphor(self):
-        payload = build_fallback_visual_payload("visual_metaphor", "心如止水", title="心境", seed_index=1)
-        payload["mediaBackdrop"] = "assets/bg-zen.png"
-        self.assertEqual(validate_visual_payload(payload, "visual_metaphor"), [])
+    def test_exhausted_retries_deletes_bad_file_and_raises_segment_error(self) -> None:
+        plan = _sample_plan()
+        ledger = VisualMemoryLedger()
 
-        payload["mediaBackdrop"] = "../secret.env"
-        self.assertTrue(validate_visual_payload(payload, "visual_metaphor"))
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SegmentGenerationError) as ctx:
+                compile_and_repair_segment(
+                    plan["segments"][0],
+                    plan["artBible"],
+                    ledger,
+                    generated_dir=Path(tmp),
+                    llm_client=lambda _s, _u: BAD_SEG_SECURITY,
+                    run_tsc=False,
+                    max_retries=2,
+                )
+            self.assertEqual(ctx.exception.segment_id, "segment_01")
+            self.assertFalse((Path(tmp) / "Segment_01.tsx").exists())
 
-        for arch in ARCHETYPES:
-            if arch == "visual_metaphor":
-                continue
-            bad = dict(payload, mediaBackdrop="assets/bg.png")
-            self.assertTrue(validate_visual_payload(bad, arch))
+    def test_generate_all_and_regenerate_single_preserves_other_segments(self) -> None:
+        plan = _sample_plan()
+        statuses: list[tuple[str, str]] = []
 
-    def test_normalize_strips_pill_and_svg_and_enforces_budget(self):
-        raw = {
-            "headline": "这是一个非常非常长的标题用来测试字数护栏是否真的会生效否则画面就会挤成一团完全失去留白",
-            "cards": [{"title": f"卡片{i}", "detail": "很详细很长的说明文字" * 5} for i in range(8)],
-            "ConceptPill": [{"text": "标签"}],
-            "mediaBackdrop": "javascript:alert(1)",
-        }
-        norm = normalize_visual_payload(raw, "kinetic_hero", fallback_text="测试")
-        self.assertEqual(validate_visual_payload(norm, "kinetic_hero"), [])
-        self.assertNotIn("ConceptPill", norm)
-        self.assertLessEqual(len(norm["cards"]), 4)
-        self.assertIsNone(norm["mediaBackdrop"])
+        def mock_all(_sys: str, user: str) -> str:
+            return GOOD_SEG_1 if '"id": "segment_01"' in user else GOOD_SEG_2
 
-    def test_select_archetype_never_repeats_adjacent(self):
-        prev = None
-        for i in range(30):
-            arch = select_shot_archetype("对比与选择", "compare", i, prev)
-            self.assertNotEqual(arch, prev)
-            prev = arch
+        with tempfile.TemporaryDirectory() as tmp:
+            gen_dir = Path(tmp)
+            out = generate_all_segments(
+                plan,
+                generated_dir=gen_dir,
+                llm_client=mock_all,
+                run_tsc=False,
+                on_segment_status=lambda sid, st, _d: statuses.append((sid, st)),
+            )
+            self.assertEqual(out["segmentIds"], ["segment_01", "segment_02"])
+            self.assertIn(("segment_01", "passed"), statuses)
+            self.assertIn(("segment_02", "passed"), statuses)
+            seg1_before = (gen_dir / "Segment_01.tsx").read_text(encoding="utf-8")
 
-    def test_generate_bespoke_payloads_offline(self):
-        plan = {
-            "metadata": {"title": "离线测试", "visualStyle": "vox_magazine", "language": "zh-CN"},
-            "artDirection": {"domain": "general"},
-            "shots": [
-                {"id": f"s{i}", "sceneId": "sc1", "text": f"第 {i} 个观点：对比与验证 {i * 10}%", "startFrame": i * 90, "durationInFrames": 90}
-                for i in range(6)
-            ],
-        }
-        from unittest import mock
-        with mock.patch.dict("os.environ", {"DEEPSEEK_API_KEY": ""}):
-            stats = generate_bespoke_shot_animations(plan, {"scenes": [{"id": "sc1", "title": "测试", "type": "hero"}]}, model="unused")
-        self.assertEqual(stats["totalShots"], 6)
-        self.assertEqual(stats["generatedCount"], 6)
-        self.assertFalse(stats["usedAi"])
-        for i, shot in enumerate(plan["shots"]):
-            self.assertEqual(validate_visual_payload(shot["visualPayload"], shot["archetype"]), [])
-            if i > 0:
-                self.assertNotEqual(shot["archetype"], plan["shots"][i - 1]["archetype"])
+            regen = regenerate_single_segment(
+                plan,
+                "segment_02",
+                user_notes="改成纵向列表对比",
+                generated_dir=gen_dir,
+                llm_client=lambda _s, _u: GOOD_SEG_2_REGEN,
+                run_tsc=False,
+            )
+            self.assertEqual(regen["segmentId"], "segment_02")
+            self.assertEqual((gen_dir / "Segment_01.tsx").read_text(encoding="utf-8"), seg1_before)
+            self.assertIn("重生成视觉", (gen_dir / "Segment_02.tsx").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

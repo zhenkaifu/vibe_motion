@@ -854,3 +854,9 @@ export const CinemaTransitionWrapper: React.FC<CinemaTransitionWrapperProps> = (
       return <div style={{width: '100%', height: '100%', ...style}}>{children}</div>;
   }
 };
+
+export const MaskWipe = MaskWipeTransition;
+export const ZoomThrough = ZoomThroughTransition;
+export const LightSweep = LightSweepTransition;
+export const CrossSlide = CrossSlideTransition;
+export const SegmentTransition = CinemaTransitionWrapper;

@@ -1,6 +1,6 @@
 import React, {useId, useMemo} from 'react';
 import {AbsoluteFill, useCurrentFrame, useVideoConfig} from 'remotion';
-import {SPRING_CINEMA, clamp01, easeSpring} from './primitives';
+import {SPRING_CINEMA, clamp01, easeSpring, sanitizeSvgId} from './primitives';
 
 /**
  * 共享电影动效内核 —— 氛围光网层（Atmosphere）。
@@ -162,7 +162,7 @@ export const FilmGrain: React.FC<{
   // 后挂载者可能引用到已卸载的 defs → 颗粒渲染失效或闪烁。
   // useId 在 SSR 与浏览器端生成同一 id，不破坏逐帧可复现性。
   const reactId = useId();
-  const filterId = `motion-film-grain-${reactId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+  const filterId = sanitizeSvgId(reactId, 'motion-film-grain');
 
   const strength = clamp01(intensity);
   if (strength <= 0) {

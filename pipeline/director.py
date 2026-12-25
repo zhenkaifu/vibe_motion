@@ -1,744 +1,519 @@
 #!/usr/bin/env python3
-"""把配音时间轴拆成内容驱动的导演镜头，并定义动画同步音效事件。"""
+"""VibeMotion Phase 1 全局艺术总纲、分段导演规划与跨段隐喻互斥校验。
+
+核心职责：
+1. 基于逐句时间轴与音乐节拍构建 ``GlobalArtBible`` 与每段 2~4 镜的 ``DirectorSegment[]``；
+2. 缺失 ``DEEPSEEK_API_KEY`` 时立即抛出 ``MissingApiKeyError``（附中文配置指引），绝不静默回退；
+3. ``validate_plan_concept_uniqueness`` 检测跨段视觉隐喻与构图撞车，支持自动重写消冲突或显式报错；
+4. 保持 ``build_director_plan`` / ``verify_director_plan`` 导出契约，与 ``remotion/src/director/types.ts`` 严格同源。
+"""
 from __future__ import annotations
 
-import argparse
+import hashlib
 import json
-from pathlib import Path
+import math
 import re
-import statistics
 from typing import Any
 
 try:
-    from .art_direction import ensure_scene_art, normalize_direction
-    from .scene_animator import (
-        ARCHETYPES,
-        build_fallback_visual_payload,
-        build_shot_visual_payloads,
-        normalize_visual_payload,
-        select_shot_archetype,
-        validate_visual_payload,
-    )
-    from .visual_themes import resolve_visual_style
+    from .segment_codegen import LlmClient, MissingApiKeyError, call_deepseek_chat, require_deepseek_api_key
+    from .visual_themes import CANONICAL_THEME_IDS, canonical_theme_id, get_theme_tokens, resolve_visual_style
 except ImportError:
-    from art_direction import ensure_scene_art, normalize_direction
-    from scene_animator import (
-        ARCHETYPES,
-        build_fallback_visual_payload,
-        build_shot_visual_payloads,
-        normalize_visual_payload,
-        select_shot_archetype,
-        validate_visual_payload,
-    )
-    from visual_themes import resolve_visual_style
+    from segment_codegen import LlmClient, MissingApiKeyError, call_deepseek_chat, require_deepseek_api_key
+    from visual_themes import CANONICAL_THEME_IDS, canonical_theme_id, get_theme_tokens, resolve_visual_style
 
-PUNCTUATION = "。．，,、；;：:—–－-…·~～！？!?"
-TRANSITIONS = ("zoom-cut", "slide-left", "wipe-up", "slide-right", "scale-drop")
-
-# 电影级镜头导演契约（与 remotion/src/director/types.ts 对齐）
-SHOT_ARCHETYPES: tuple[str, ...] = ARCHETYPES
-CINEMA_TRANSITIONS: tuple[str, ...] = ("mask-wipe", "zoom-through", "light-sweep", "cross-slide")
-CAMERA_MOVES: tuple[str, ...] = ("dolly_in", "pan_soft", "tilt_3d", "static_lock")
-MAX_BEAT_ACCENTS_PER_SHOT = 3
-MIN_BEAT_ACCENT_GAP_FRAMES = 18
+TRANSITION_TYPES: tuple[str, ...] = (
+    "mask-wipe",
+    "zoom-through",
+    "light-sweep",
+    "cross-slide",
+)
 
 
-def _normalize_transition_value(value: Any) -> str:
-    return str(value or "").strip().lower().replace("_", "-")
+def _tokenize_zh_en(text: str) -> set[str]:
+    cleaned = re.sub(r"[^\w\u4e00-\u9fff]+", " ", str(text or "").lower()).strip()
+    tokens: set[str] = set()
+    for part in cleaned.split():
+        if re.search(r"[\u4e00-\u9fff]", part):
+            # 中文按 2-gram 切分以便语义重合检测
+            if len(part) <= 2:
+                tokens.add(part)
+            else:
+                for i in range(len(part) - 1):
+                    tokens.add(part[i : i + 2])
+        elif len(part) >= 2:
+            tokens.add(part)
+    return tokens
 
 
-def choose_camera_move(archetype: str, shot_index: int = 0) -> str:
-    """按构图原型匹配运镜（dolly_in / pan_soft / tilt_3d / static_lock）。"""
-    mapping = {
-        "kinetic_hero": "dolly_in",
-        "split_compare": "pan_soft" if shot_index % 2 == 0 else "static_lock",
-        "metric_spotlight": "dolly_in",
-        "bento_showcase": "tilt_3d",
-        "timeline_flow": "pan_soft",
-        "quote_cinema": "static_lock",
-        "isometric_diagram": "tilt_3d",
-        "visual_metaphor": "dolly_in",
-    }
-    move = mapping.get(archetype, "dolly_in")
-    return move if move in CAMERA_MOVES else "dolly_in"
+def _text_similarity(a: str, b: str) -> float:
+    ta = _tokenize_zh_en(a)
+    tb = _tokenize_zh_en(b)
+    if not ta or not tb:
+        return 0.0
+    inter = len(ta & tb)
+    union = len(ta | tb)
+    return inter / max(1, union)
 
 
-def compute_beat_accent_frames(
-    start_frame: int,
-    duration_in_frames: int,
-    downbeat_frames: list[int] | None = None,
-    beat_frames: list[int] | None = None,
-) -> list[int]:
-    """把全局音乐重拍映射为镜头局部 ``beatAccentFrames``（克制稀疏：≤3 个且间隔 ≥18 帧）。
-
-    优先选用重拍（downbeat），若镜头内没有重拍再参考普通节拍或句首 0 帧；
-    返回值全部是相对镜头起点的局部帧号，便于 ShotStage 在 Sequence 内直接使用。
-    """
-    dur = max(1, int(duration_in_frames))
-    s0 = int(start_frame)
-    pool = [int(f) for f in (downbeat_frames or []) if s0 + 2 <= int(f) <= s0 + dur - 10]
-    if not pool:
-        pool = [int(f) for f in (beat_frames or []) if s0 + 4 <= int(f) <= s0 + dur - 12]
-    locals_sorted = sorted({max(0, f - s0) for f in pool})
-    if not locals_sorted:
-        locals_sorted = [0] if dur >= 8 else []
-
-    # 间隔抽稀
-    thinned: list[int] = []
-    for f in locals_sorted:
-        if not thinned or f - thinned[-1] >= MIN_BEAT_ACCENT_GAP_FRAMES:
-            thinned.append(f)
-    if len(thinned) > MAX_BEAT_ACCENTS_PER_SHOT:
-        last_idx = len(thinned) - 1
-        idxs = sorted({0, round(last_idx / 2), last_idx})
-        thinned = [thinned[i] for i in idxs]
-    return [f for f in thinned if 0 <= f < dur][:MAX_BEAT_ACCENTS_PER_SHOT]
-
-
-def validate_aesthetic_plan(plan: dict[str, Any]) -> list[str]:
-    """美学规则护栏校验：相邻原型不重复、字数密度受控、转场/运镜/节拍枚举合法。"""
-    failures: list[str] = []
-    shots = plan.get("shots") if isinstance(plan, dict) else None
-    if not isinstance(shots, list) or not shots:
-        return ["美学校验：shots 为空或非法"]
-
-    prev_arch: str | None = None
-    for idx, shot in enumerate(shots):
-        label = shot.get("id") or f"shot-{idx}"
-        arch = shot.get("archetype")
-        if arch not in SHOT_ARCHETYPES:
-            failures.append(f"{label} 非法 archetype：{arch!r}")
-        elif prev_arch is not None and arch == prev_arch:
-            failures.append(f"{label} 与上一镜重复构图原型：{arch}")
-        prev_arch = arch if isinstance(arch, str) else None
-
-        trans = _normalize_transition_value(shot.get("transitionIn"))
-        if trans not in CINEMA_TRANSITIONS:
-            failures.append(f"{label} 非法 transitionIn：{shot.get('transitionIn')!r}")
-        if shot.get("cameraMove") not in CAMERA_MOVES:
-            failures.append(f"{label} 非法 cameraMove：{shot.get('cameraMove')!r}")
-
-        dur = int(shot.get("durationInFrames") or 0)
-        beats = shot.get("beatAccentFrames")
-        if not isinstance(beats, list):
-            failures.append(f"{label} beatAccentFrames 必须是数组")
-        else:
-            if len(beats) > MAX_BEAT_ACCENTS_PER_SHOT:
-                failures.append(f"{label} beatAccentFrames 过密（{len(beats)} 个，上限 {MAX_BEAT_ACCENTS_PER_SHOT}）")
-            prev_b: int | None = None
-            for b in beats:
-                if not isinstance(b, int) or isinstance(b, bool) or b < 0 or b >= max(1, dur):
-                    failures.append(f"{label} beatAccentFrames 越界：{b!r}")
-                elif prev_b is not None and b - prev_b < MIN_BEAT_ACCENT_GAP_FRAMES:
-                    failures.append(f"{label} beatAccentFrames 间隔过密：{b - prev_b} 帧")
-                if isinstance(b, int):
-                    prev_b = b
-
-        payload_errors = validate_visual_payload(shot.get("visualPayload"), str(arch or ""))
-        failures.extend(f"{label} visualPayload：{msg}" for msg in payload_errors)
-    return failures
-
-
-def enforce_aesthetic_plan(plan: dict[str, Any]) -> dict[str, Any]:
-    """自动修正镜头的美学护栏违例（原地修正并返回 plan）。"""
-    shots = plan.get("shots") if isinstance(plan, dict) else []
-    if not isinstance(shots, list):
-        return plan
-    metadata = plan.get("metadata") if isinstance(plan.get("metadata"), dict) else {}
-    rhythm = plan.get("rhythm") if isinstance(plan.get("rhythm"), dict) else {}
-    beat_frames = rhythm.get("beatFrames") if isinstance(rhythm.get("beatFrames"), list) else []
-    downbeat_frames = rhythm.get("downbeatFrames") if isinstance(rhythm.get("downbeatFrames"), list) else beat_frames
-    language = str(metadata.get("language") or "zh-CN")
-    chinese = language.lower().startswith("zh")
-
-    prev_arch: str | None = None
-    for idx, shot in enumerate(shots):
-        arch = shot.get("archetype")
-        if arch not in SHOT_ARCHETYPES or (prev_arch is not None and arch == prev_arch):
-            arch = select_shot_archetype(str(shot.get("text", "")), "hero", idx, prev_arch, is_opening=(idx == 0))
-        shot["archetype"] = arch
-        prev_arch = arch
-
-        trans = _normalize_transition_value(shot.get("transitionIn"))
-        if trans not in CINEMA_TRANSITIONS:
-            trans = CINEMA_TRANSITIONS[idx % len(CINEMA_TRANSITIONS)]
-        shot["transitionIn"] = trans
-
-        if shot.get("cameraMove") not in CAMERA_MOVES:
-            shot["cameraMove"] = choose_camera_move(arch, idx)
-
-        dur = int(shot.get("durationInFrames") or 0)
-        beats = shot.get("beatAccentFrames")
-        need_beats = not isinstance(beats, list) or len(beats) > MAX_BEAT_ACCENTS_PER_SHOT
-        if not need_beats and isinstance(beats, list):
-            for j, b in enumerate(beats):
-                if not isinstance(b, int) or b < 0 or b >= max(1, dur):
-                    need_beats = True
-                elif j > 0 and b - beats[j - 1] < MIN_BEAT_ACCENT_GAP_FRAMES:
-                    need_beats = True
-        if need_beats:
-            shot["beatAccentFrames"] = compute_beat_accent_frames(int(shot.get("startFrame") or 0), dur, downbeat_frames, beat_frames)
-
-        vp = normalize_visual_payload(shot.get("visualPayload"), arch, fallback_text=str(shot.get("text", "")), chinese=chinese, seed_index=idx)
-        shot["visualPayload"] = vp
-    return plan
-
-
-def clean_display(value: str) -> str:
-    return re.sub(r"\s+", " ", value).strip().rstrip(PUNCTUATION)
-
-
-def cue_text(cue: dict[str, Any], chinese: bool) -> str:
-    separator = "" if chinese else " "
-    return separator.join(str(word.get("text", "")) for word in cue.get("words", [])).strip()
-
-
-SEMANTIC_SFX_RULES: list[tuple[tuple[str, ...], str, str]] = [
-    (("刷", "滑", "划", "滚动", "屏幕", "手机", "swipe", "scroll", "feed"), "swipe", "pop"),
-    (("时间", "时钟", "沙漏", "小时", "分钟", "倒计时", "秒", "clock", "time", "hour"), "tick", "whoosh"),
-    (("碎片", "切割", "碎", "打破", "撕裂", "崩塌", "shatter", "break", "fragment"), "shatter", "pulse"),
-    (("多巴胺", "愉悦", "奖赏", "惊喜", "灵感", "顿悟", "火花", "神经", "dopamine", "spark", "reward"), "spark", "heartbeat"),
-    (("算法", "扫描", "雷达", "探测", "推荐", "精准", "识别", "检索", "algorithm", "radar", "search"), "radar", "typing"),
-    (("点赞", "通知", "提醒", "弹窗", "消息", "红点", "铃", "notification", "like", "alert"), "bell", "pop"),
-    (("记录", "数据", "代码", "输入", "参数", "计算", "模型", "data", "code", "compute"), "typing", "radar"),
-    (("齿轮", "机制", "系统", "运转", "循环", "链条", "引擎", "gear", "system", "loop", "cycle"), "gear", "pulse"),
-    (("关闭", "停下", "停止", "控制", "锁", "拒绝", "设定", "限制", "stop", "off", "control", "lock"), "switch_off", "click"),
-    (("画卷", "书", "历史", "古典", "哲学", "故事", "文字", "文明", "book", "history", "story", "philosophy"), "page_turn", "chime"),
-    (("陷阱", "上瘾", "牵引", "力量", "真相", "隐藏", "危险", "控制", "诱惑", "trap", "addict", "hidden"), "tension", "heartbeat"),
-    (("大脑", "情绪", "焦虑", "心跳", "专注", "注意", "感受", "brain", "emotion", "focus", "attention"), "heartbeat", "spark"),
-    (("增长", "复利", "攀升", "跃升", "突破", "火箭", "进化", "growth", "rise", "exponential"), "rise", "spark"),
-    (("对比", "区别", "不同", "相反", "一边", "另一边", "compare", "contrast", "versus"), "whoosh", "pop"),
-    (("总结", "记住", "关键", "相处", "掌握", "自由", "答案", "summary", "key", "solution"), "success", "chime"),
-]
-FALLBACK_SFX_CYCLE = ("whoosh", "pop", "spark", "gear", "page_turn", "radar", "tick", "heartbeat", "rise", "chime")
-
-
-def _pick_semantic_sfx(
-    text: str,
-    scene_type: str,
-    shot_index: int,
-    prev_primary: str = "",
-) -> tuple[str, str]:
-    """根据当前镜头的真实文案内容匹配最贴切的拟真音效，并严格避免相邻镜头重复同一种声音。"""
-    lower = text.lower()
-    matched: list[tuple[str, str]] = []
-    for keywords, primary, secondary in SEMANTIC_SFX_RULES:
-        if any(kw in lower for kw in keywords):
-            matched.append((primary, secondary))
-
-    for primary, secondary in matched:
-        if primary != prev_primary:
-            return primary, secondary
-    if matched:
-        # 命中但主音与上一镜相同，则把次音提为主音
-        p, s = matched[0]
-        return (s, p) if s != prev_primary else (FALLBACK_SFX_CYCLE[(shot_index + 3) % len(FALLBACK_SFX_CYCLE)], s)
-
-    if scene_type == "text":
-        cand = "success" if prev_primary != "success" else "spark"
-        return cand, "chime"
-    if scene_type == "compare":
-        cand = "whoosh" if prev_primary != "whoosh" else "pop"
-        return cand, "tick"
-    if scene_type == "flow":
-        cand = "gear" if prev_primary != "gear" else "radar"
-        return cand, "pop"
-
-    primary = FALLBACK_SFX_CYCLE[shot_index % len(FALLBACK_SFX_CYCLE)]
-    if primary == prev_primary:
-        primary = FALLBACK_SFX_CYCLE[(shot_index + 1) % len(FALLBACK_SFX_CYCLE)]
-    secondary = FALLBACK_SFX_CYCLE[(shot_index + 4) % len(FALLBACK_SFX_CYCLE)]
-    return primary, secondary
-
-
-def animation_events(
-    scene: dict[str, Any],
-    shot_index: int,
-    shot_count: int,
-    shot_text: str = "",
-    prev_sound: str = "",
-    duration_frames: int = 120,
-) -> list[dict[str, Any]]:
-    """按镜头真实内容动态分配多样化拟真立体声音效（彻底消除全片单一“噔”声）。"""
-    context = f"{shot_text} {scene.get('title', '')}"
-    primary, secondary = _pick_semantic_sfx(context, str(scene.get("type", "hero")), shot_index, prev_sound)
-    events: list[dict[str, Any]] = []
-    pan_dir = -0.22 if shot_index % 2 == 0 else 0.22
-
-    if shot_index == 0 and primary != "whoosh":
-        events.append({"name": "shot-in", "frame": 0, "sound": "whoosh", "intensity": 0.16, "pan": 0.0})
-
-    art_frame = min(max(4, duration_frames - 10), 6)
-    events.append({
-        "name": "art",
-        "frame": art_frame,
-        "sound": primary,
-        "intensity": 0.24,
-        "pan": pan_dir,
-    })
-
-    if duration_frames >= 75 and secondary != primary:
-        mid_frame = min(duration_frames - 14, max(26, int(duration_frames * 0.42)))
-        events.append({
-            "name": "detail",
-            "frame": mid_frame,
-            "sound": secondary,
-            "intensity": 0.18,
-            "pan": -pan_dir,
-        })
-
-    if scene.get("type") == "text" and shot_index == shot_count - 1 and primary != "success":
-        res_frame = min(duration_frames - 10, max(34, int(duration_frames * 0.65)))
-        events.append({"name": "resolve", "frame": res_frame, "sound": "success", "intensity": 0.28, "pan": 0.0})
-    return events
-
-
-def group_cues(cues: list[dict[str, Any]], fps: int) -> list[list[dict[str, Any]]]:
-    """先还原完整句，再在句边界切镜，避免切在半句话上。"""
-    sentences: list[dict[str, Any]] = []
-    buffered_words: list[dict[str, Any]] = []
-    sentence_start = 0
-    scene_id = cues[0].get("sceneId") if cues else ""
-    for cue in cues:
-        for word in cue.get("words", []):
-            if not buffered_words:
-                sentence_start = word["startFrame"]
-            buffered_words.append(word)
-            if re.search(r"[。！？!?；;]$", str(word.get("text", ""))):
-                sentences.append({
-                    "sceneId": scene_id,
-                    "startFrame": sentence_start,
-                    "endFrame": word["endFrame"],
-                    "words": buffered_words,
-                })
-                buffered_words = []
-    if buffered_words:
-        sentences.append({
-            "sceneId": scene_id,
-            "startFrame": sentence_start,
-            "endFrame": buffered_words[-1]["endFrame"],
-            "words": buffered_words,
-        })
+def group_shots_into_segments(
+    shots: list[dict[str, Any]],
+    *,
+    fps: int = 30,
+    min_shots_per_seg: int = 2,
+    max_shots_per_seg: int = 4,
+    target_seg_seconds: float = 14.0,
+) -> list[list[dict[str, Any]]]:
+    """将扁平镜头列表自然拆分为每段 2~4 镜（约 10~20 秒）的叙事段落。"""
+    if not shots:
+        return []
+    n = len(shots)
+    if n <= max_shots_per_seg:
+        return [list(shots)]
 
     groups: list[list[dict[str, Any]]] = []
-    current: list[dict[str, Any]] = []
-    for sentence in sentences:
-        if current:
-            start = current[0]["startFrame"]
-            duration = sentence["endFrame"] - start
-            current_duration = current[-1]["endFrame"] - start
-            if current_duration >= 2.8 * fps and duration > 6.2 * fps:
-                groups.append(current)
-                current = []
-        current.append(sentence)
-        if current[-1]["endFrame"] - current[0]["startFrame"] >= 4.2 * fps:
-            groups.append(current)
-            current = []
-    if current:
-        if groups:
-            previous = groups[-1]
-            previous_duration = previous[-1]["endFrame"] - previous[0]["startFrame"]
-            current_duration = current[-1]["endFrame"] - current[0]["startFrame"]
-            if current_duration < 2.8 * fps and previous_duration + current_duration <= 8.5 * fps:
-                groups[-1] = previous + current
-                current = []
-        if current:
-            groups.append(current)
+    cur: list[dict[str, Any]] = []
+    cur_frames = 0
+    target_frames = int(round(target_seg_seconds * fps))
+
+    for i, shot in enumerate(shots):
+        cur.append(shot)
+        cur_frames += max(1, int(shot.get("durationInFrames", fps * 4)))
+        remaining = n - (i + 1)
+
+        # 避免下一轮因 remaining == 1 导致 cur 超过 max_shots_per_seg
+        if len(cur) == max_shots_per_seg - 1 and remaining == 2:
+            groups.append(cur)
+            cur = []
+            cur_frames = 0
+            continue
+
+        should_cut = (
+            len(cur) >= max_shots_per_seg
+            or (len(cur) >= min_shots_per_seg and cur_frames >= target_frames)
+        )
+        if should_cut and (remaining == 0 or remaining >= min_shots_per_seg):
+            if len(cur) > max_shots_per_seg:
+                mid = len(cur) // 2
+                groups.append(cur[:mid])
+                groups.append(cur[mid:])
+            else:
+                groups.append(cur)
+            cur = []
+            cur_frames = 0
+
+    if cur:
+        if len(cur) > max_shots_per_seg:
+            mid = len(cur) // 2
+            groups.append(cur[:mid])
+            groups.append(cur[mid:])
+        elif len(cur) < min_shots_per_seg and groups and len(groups[-1]) + len(cur) <= max_shots_per_seg:
+            groups[-1].extend(cur)
+        elif len(cur) < min_shots_per_seg and groups and len(groups[-1]) > min_shots_per_seg:
+            borrowed = groups[-1].pop()
+            groups.append([borrowed] + cur)
+        else:
+            groups.append(cur)
+
     return groups
 
 
-def _clean_match_text(text: str) -> str:
-    return re.sub(r"[\s。．，,、；;：:—–－\-…·~～！？!?\"'“”‘’()（）\[\]【】]+", "", text).lower()
+def extract_shots_from_timeline(timeline: dict[str, Any]) -> list[dict[str, Any]]:
+    """从 timeline.json（subtitles 或 scenes）提取规范化的逐句镜头列表。"""
+    fps = int((timeline.get("metadata") or {}).get("fps") or 30)
+    subtitles = timeline.get("subtitles") or []
+    shots: list[dict[str, Any]] = []
+
+    if subtitles:
+        for idx, cue in enumerate(subtitles):
+            start_f = max(0, int(cue.get("startFrame", 0)))
+            end_f = max(start_f + fps, int(cue.get("endFrame", start_f + fps * 3)))
+            shots.append(
+                {
+                    "id": f"shot_{idx + 1:02d}",
+                    "startFrame": start_f,
+                    "durationInFrames": max(1, end_f - start_f),
+                    "text": str(cue.get("text", "")).strip(),
+                    "words": list(cue.get("words") or []),
+                }
+            )
+    else:
+        cursor = 0
+        for idx, scene in enumerate(timeline.get("scenes") or []):
+            dur = max(fps * 2, int(scene.get("durationInFrames", fps * 5)))
+            start_f = int(scene.get("startFrame", cursor))
+            shots.append(
+                {
+                    "id": f"shot_{idx + 1:02d}",
+                    "startFrame": start_f,
+                    "durationInFrames": dur,
+                    "text": str(scene.get("narration") or scene.get("title") or "").strip(),
+                    "words": [],
+                }
+            )
+            cursor = start_f + dur
+
+    # 确保连续无空隙
+    total_frames = int((timeline.get("metadata") or {}).get("totalFrames") or 0)
+    if shots:
+        shots.sort(key=lambda s: s["startFrame"])
+        for i in range(len(shots)):
+            if i == 0:
+                shots[i]["startFrame"] = 0
+            else:
+                shots[i]["startFrame"] = shots[i - 1]["startFrame"] + shots[i - 1]["durationInFrames"]
+            if i + 1 < len(shots):
+                next_s = max(shots[i]["startFrame"] + 30, shots[i + 1]["startFrame"])
+                shots[i]["durationInFrames"] = max(30, next_s - shots[i]["startFrame"])
+        if total_frames > 0:
+            last = shots[-1]
+            rem = total_frames - last["startFrame"]
+            if rem >= 30:
+                last["durationInFrames"] = rem
+    return shots
 
 
-def _find_word_trigger_frame(
-    label: str,
-    local_words: list[dict[str, Any]],
-    min_frame: int,
-    max_frame: int,
-) -> int | None:
-    """在真实 Edge-TTS 词时间戳中定位某个视觉节点/关键词首次被念到的帧位置（优先精确匹配全词，再退化到二字近似）。"""
-    target = _clean_match_text(label)
-    if not target or not local_words:
-        return None
-
-    # Pass 1: 全局优先查找精确匹配（完整 label 出现在连续 1-5 词内）
-    n = len(local_words)
-    for i in range(n):
-        start_f = int(local_words[i]["startFrame"])
-        if start_f < min_frame - 6 or start_f > max_frame:
-            continue
-        joined = ""
-        for span in range(min(5, n - i)):
-            joined += _clean_match_text(str(local_words[i + span].get("text", "")))
-            if joined and target in joined:
-                return max(min_frame, start_f)
-
-    # Pass 2: 仅当整段都未精确念出该标签时，才做二字词干近似匹配（取靠前的非重叠词干）
-    if len(target) >= 2:
-        bigrams = [target[k : k + 2] for k in range(len(target) - 1)]
-        for i in range(n):
-            start_f = int(local_words[i]["startFrame"])
-            if start_f < min_frame + 10 or start_f > max_frame:
-                continue
-            joined = ""
-            for span in range(min(4, n - i)):
-                joined += _clean_match_text(str(local_words[i + span].get("text", "")))
-                if any(bg in joined for bg in bigrams):
-                    return max(min_frame, start_f)
-    return None
+def _extract_json_block(raw: str) -> dict[str, Any]:
+    text = (raw or "").strip()
+    m = re.search(r"```(?:json)?\s*\n([\s\S]*?)\n```", text)
+    if m:
+        text = m.group(1).strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        text = text[start : end + 1]
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("DeepSeek 返回的总纲规划不是有效 JSON 对象")
+    return data
 
 
-def _snap_local_to_beat(frame: int, scene_start: int, beat_frames: list[int], tolerance: int = 6) -> int:
-    if not beat_frames:
-        return frame
-    global_f = scene_start + frame
-    nearest = min(beat_frames, key=lambda b: abs(b - global_f))
-    if abs(nearest - global_f) <= tolerance:
-        return max(0, nearest - scene_start)
-    return frame
-
-
-def _extract_clause_chips(cues: list[dict[str, Any]], scene_start: int, chinese: bool) -> list[dict[str, Any]]:
-    """把每幕旁白按短语边界切分为 2-3.5s 的视觉聚焦节拍，供动态大字/徽章随说话实时联动。"""
-    words: list[dict[str, Any]] = []
-    for cue in cues:
-        for w in cue.get("words", []):
-            words.append({
-                "text": str(w.get("text", "")),
-                "startFrame": max(0, int(w["startFrame"]) - scene_start),
-                "endFrame": max(1, int(w["endFrame"]) - scene_start),
-            })
-    if not words:
-        return []
-
-    clauses: list[list[dict[str, Any]]] = []
-    buf: list[dict[str, Any]] = []
-    for w in words:
-        buf.append(w)
-        if re.search(r"[，,。！？!?；;：:]$", w["text"]) or len(buf) >= (8 if chinese else 6):
-            clauses.append(buf)
-            buf = []
-    if buf:
-        clauses.append(buf)
-
-    chips: list[dict[str, Any]] = []
-    sep = "" if chinese else " "
-    for cl in clauses:
-        raw = clean_display(sep.join(w["text"] for w in cl))
-        if not raw:
-            continue
-        # 提炼简洁视觉短句（不超过 14 个字，避免变成大段文字墙）
-        short = raw if len(raw) <= 16 else raw[:15] + "…"
-        chips.append({
-            "text": short,
-            "startFrame": cl[0]["startFrame"],
-            "endFrame": cl[-1]["endFrame"],
-        })
-    return chips
-
-
-def build_scene_choreography(
-    scene: dict[str, Any],
-    scene_index: int,
-    cues: list[dict[str, Any]],
+def _compute_segment_beat_frames(
+    start_frame: int,
+    duration_frames: int,
+    beat_times_sec: list[float],
     fps: int,
-    chinese: bool,
-    beat_frames: list[int],
+) -> list[int]:
+    if not beat_times_sec:
+        step = max(12, int(round(fps * 1.2)))
+        return list(range(step // 2, duration_frames, step))
+    seg_beats: list[int] = []
+    for bt in beat_times_sec:
+        f = int(round(float(bt) * fps))
+        local = f - start_frame
+        if 0 <= local < duration_frames:
+            seg_beats.append(local)
+    return sorted(set(seg_beats))
+
+
+def validate_plan_concept_uniqueness(
+    plan: dict[str, Any],
+    *,
+    similarity_threshold: float = 0.55,
+    llm_client: LlmClient | None = None,
+    api_key: str | None = None,
+    auto_resolve: bool = True,
+) -> tuple[bool, list[str]]:
+    """检测全片各分段的视觉隐喻与构图是否存在撞车；冲突时可触发重写或返回冲突列表。"""
+    segments = plan.get("segments") or []
+
+    def _find_collisions() -> list[tuple[int, int, str]]:
+        hits: list[tuple[int, int, str]] = []
+        for i in range(len(segments)):
+            for j in range(i + 1, len(segments)):
+                si, sj = segments[i], segments[j]
+                ci = str(si.get("assignedVisualConcept", "")).strip()
+                cj = str(sj.get("assignedVisualConcept", "")).strip()
+                pi = str(si.get("assignedComposition", "")).strip()
+                pj = str(sj.get("assignedComposition", "")).strip()
+                sim_c = _text_similarity(ci, cj)
+                sim_p = _text_similarity(pi, pj)
+                if not ci or not cj:
+                    hits.append((i, j, f"{si['id']} 或 {sj['id']} 缺少 assignedVisualConcept"))
+                elif ci == cj or sim_c >= similarity_threshold:
+                    hits.append(
+                        (i, j, f"{si['id']} 与 {sj['id']} 视觉隐喻撞车（相似度 {sim_c:.2f}）：「{ci}」 vs 「{cj}」")
+                    )
+                elif pi and pj and (pi == pj or sim_p >= 0.75):
+                    hits.append(
+                        (i, j, f"{si['id']} 与 {sj['id']} 构图骨架撞车（相似度 {sim_p:.2f}）：「{pi}」 vs 「{pj}」")
+                    )
+        return hits
+
+    collisions = _find_collisions()
+    if not collisions:
+        return True, []
+
+    if auto_resolve and (llm_client is not None or api_key):
+        # 针对冲突段落调用一次定向重写以消除隐喻与构图撞车
+        conflict_indices = sorted({j for _, j, _ in collisions})
+        used_concepts = [segments[k].get("assignedVisualConcept", "") for k in range(len(segments)) if k not in conflict_indices]
+        used_comps = [segments[k].get("assignedComposition", "") for k in range(len(segments)) if k not in conflict_indices]
+        sys_p = (
+            "你是电影动态视觉总导演。以下分段的视觉隐喻或构图与前序段落撞车，请为这些冲突段落重新设计完全原创、"
+            "互不重复的 assignedVisualConcept、assignedComposition、assignedMotion，返回 JSON："
+            '{"rewrites": [{"id": "segment_02", "assignedVisualConcept": "...", "assignedComposition": "...", "assignedMotion": "..."}]}'
+        )
+        usr_p = json.dumps(
+            {
+                "conflicts": [msg for _, _, msg in collisions],
+                "alreadyUsedConcepts": used_concepts,
+                "alreadyUsedCompositions": used_comps,
+                "segmentsToRewrite": [
+                    {"id": segments[idx]["id"], "title": segments[idx].get("title", ""), "shots": [s["text"] for s in segments[idx].get("shots", [])]}
+                    for idx in conflict_indices
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        raw = llm_client(sys_p, usr_p) if llm_client is not None else call_deepseek_chat(sys_p, usr_p, api_key=api_key, temperature=0.8)
+        try:
+            parsed = _extract_json_block(raw)
+            rewrite_map = {str(r["id"]): r for r in (parsed.get("rewrites") or []) if isinstance(r, dict) and r.get("id")}
+            for idx in conflict_indices:
+                sid = segments[idx]["id"]
+                if sid in rewrite_map:
+                    rw = rewrite_map[sid]
+                    for field in ("assignedVisualConcept", "assignedComposition", "assignedMotion"):
+                        if rw.get(field):
+                            segments[idx][field] = str(rw[field]).strip()
+        except Exception:
+            pass
+        collisions = _find_collisions()
+
+    return len(collisions) == 0, [msg for _, _, msg in collisions]
+
+
+def verify_director_plan(plan: dict[str, Any]) -> list[str]:
+    """校验 DirectorPlan 是否严格符合 remotion/src/director/types.ts 契约。"""
+    errors: list[str] = []
+    if not isinstance(plan, dict):
+        return ["DirectorPlan 必须是 JSON 对象"]
+
+    meta = plan.get("metadata")
+    if not isinstance(meta, dict):
+        errors.append("缺少 metadata 字段")
+    else:
+        for req in ("fps", "width", "height", "totalFrames", "visualStyle", "jobId"):
+            if req not in meta:
+                errors.append(f"metadata 缺少必要字段：{req}")
+        if meta.get("visualStyle") not in CANONICAL_THEME_IDS:
+            errors.append(f"metadata.visualStyle 非法：{meta.get('visualStyle')}")
+
+    bible = plan.get("artBible")
+    if not isinstance(bible, dict):
+        errors.append("缺少 artBible 字段")
+    else:
+        for req in ("themeId", "narrativeTone", "colorDirectives", "typographyRule", "motionRule", "seed"):
+            if req not in bible:
+                errors.append(f"artBible 缺少必要字段：{req}")
+
+    segments = plan.get("segments")
+    if not isinstance(segments, list) or not segments:
+        errors.append("segments 必须是非空数组")
+    else:
+        cursor = 0
+        for idx, seg in enumerate(segments):
+            for req in (
+                "id",
+                "index",
+                "title",
+                "startFrame",
+                "durationInFrames",
+                "transitionIn",
+                "assignedVisualConcept",
+                "assignedComposition",
+                "assignedMotion",
+                "beatAccentFrames",
+                "shots",
+            ):
+                if req not in seg:
+                    errors.append(f"segments[{idx}] 缺少字段：{req}")
+            if seg.get("transitionIn") not in TRANSITION_TYPES:
+                errors.append(f"{seg.get('id')} transitionIn 非法：{seg.get('transitionIn')}")
+            if int(seg.get("startFrame", -1)) != cursor:
+                errors.append(f"{seg.get('id')} startFrame 不连续：期望 {cursor} 实际 {seg.get('startFrame')}")
+            dur = int(seg.get("durationInFrames", 0))
+            if dur <= 0:
+                errors.append(f"{seg.get('id')} durationInFrames 必须 > 0")
+            cursor += max(0, dur)
+            if not seg.get("shots"):
+                errors.append(f"{seg.get('id')} shots 不能为空")
+
+    ok_unique, collisions = validate_plan_concept_uniqueness(plan, auto_resolve=False)
+    if not ok_unique:
+        errors.extend(collisions)
+
+    return errors
+
+
+def build_director_plan(
+    timeline: dict[str, Any],
+    *,
+    topic: str = "",
+    visual_style: str | None = None,
+    job_id: str = "job_default",
+    bgm_analysis: dict[str, Any] | None = None,
+    api_key: str | None = None,
+    llm_client: LlmClient | None = None,
 ) -> dict[str, Any]:
-    """为单幕生成词级时间戳驱动的连续视觉编排（彻底消除同幕重画与文画脱节）。"""
-    scene_start = int(scene["startFrame"])
-    duration = int(scene["durationInFrames"])
-    audio_start = max(4, int(scene.get("audioStartFrame", scene_start + 12)) - scene_start)
-    audio_end = min(duration - 8, max(audio_start + fps, int(scene.get("audioEndFrame", scene_start + duration - 12)) - scene_start))
+    """Phase 1：基于逐句时间轴与音乐节拍规划 GlobalArtBible 与互斥分段导演方案。
 
-    local_words: list[dict[str, Any]] = []
-    for cue in cues:
-        for w in cue.get("words", []):
-            local_words.append({
-                "text": str(w.get("text", "")),
-                "startFrame": max(0, int(w["startFrame"]) - scene_start),
-                "endFrame": max(1, int(w["endFrame"]) - scene_start),
-            })
+    若未配置 DEEPSEEK_API_KEY 且未注入测试用 llm_client，立即抛出 MissingApiKeyError，
+    绝不静默回退到预制模板。
+    """
+    if llm_client is None:
+        api_key = require_deepseek_api_key(api_key)
 
-    visual = scene.get("visual") if isinstance(scene.get("visual"), dict) else {}
-    stype = str(scene.get("type", "hero"))
+    meta_in = timeline.get("metadata") or {}
+    fps = int(meta_in.get("fps") or 30)
+    width = int(meta_in.get("width") or 1920)
+    height = int(meta_in.get("height") or 1080)
+    theme_id = canonical_theme_id(visual_style) if visual_style in CANONICAL_THEME_IDS else resolve_visual_style(visual_style, title=topic)
+    theme_tokens = get_theme_tokens(theme_id)
 
-    raw_steps: list[dict[str, str]] = []
-    if stype == "flow":
-        for node in (visual.get("nodes") or [])[:5]:
-            lbl = clean_display(str(node.get("label") if isinstance(node, dict) else node))
-            if lbl:
-                raw_steps.append({"kind": "node", "label": lbl, "detail": ""})
-    elif stype == "compare":
-        for item in (visual.get("items") or [])[:4]:
-            if isinstance(item, dict) and item.get("label"):
-                raw_steps.append({
-                    "kind": "compare",
-                    "label": clean_display(str(item["label"])),
-                    "detail": clean_display(str(item.get("value", ""))),
-                })
+    raw_shots = extract_shots_from_timeline(timeline)
+    if not raw_shots:
+        raise ValueError("时间轴中没有可用的台词或镜头，无法生成分段导演规划")
 
-    if not raw_steps:
-        for kw in (visual.get("keywords") or [])[:6]:
-            lbl = clean_display(str(kw))
-            if lbl:
-                raw_steps.append({"kind": "keyword", "label": lbl, "detail": ""})
+    groups = group_shots_into_segments(raw_shots, fps=fps)
+    beat_times = list((bgm_analysis or {}).get("downbeats") or (bgm_analysis or {}).get("beats") or [])
 
-    if not raw_steps:
-        # 从旁白短语中提取 3 个核心步骤，确保每幕都有丰富的动态视觉推进
-        clauses = _extract_clause_chips(cues, scene_start, chinese)
-        for cl in clauses[:4]:
-            raw_steps.append({"kind": "keyword", "label": cl["text"][:12], "detail": ""})
-        if not raw_steps:
-            raw_steps.append({"kind": "keyword", "label": clean_display(scene.get("title", "核心观点"))[:14], "detail": ""})
+    segment_skeletons: list[dict[str, Any]] = []
+    for idx, grp in enumerate(groups):
+        seg_id = f"segment_{idx + 1:02d}"
+        start_frame = grp[0]["startFrame"]
+        end_frame = grp[-1]["startFrame"] + grp[-1]["durationInFrames"]
+        dur_frames = max(30, end_frame - start_frame)
+        local_shots = []
+        for s_idx, sh in enumerate(grp):
+            local_shots.append(
+                {
+                    "id": f"seg{idx + 1:02d}_shot{s_idx + 1:02d}",
+                    "startOffsetFrame": max(0, sh["startFrame"] - start_frame),
+                    "durationInFrames": max(1, int(sh["durationInFrames"])),
+                    "text": sh["text"],
+                    "words": sh.get("words") or [],
+                }
+            )
+        segment_skeletons.append(
+            {
+                "id": seg_id,
+                "index": idx,
+                "startFrame": start_frame,
+                "durationInFrames": dur_frames,
+                "beatAccentFrames": _compute_segment_beat_frames(start_frame, dur_frames, beat_times, fps),
+                "shots": local_shots,
+            }
+        )
 
-    # 第一步：在整幕真实口播词时间戳里全局搜索每个步骤被念到的精确帧位置
-    step_count = len(raw_steps)
-    speech_span = max(fps, audio_end - audio_start)
-    prelim: list[dict[str, Any]] = []
-    for idx, item in enumerate(raw_steps):
-        matched = _find_word_trigger_frame(item["label"], local_words, max(4, audio_start - 4), duration - 16)
-        prelim.append({
-            **item,
-            "origIdx": idx,
-            "matchedFrame": matched,
-        })
+    total_frames = sum(s["durationInFrames"] for s in segment_skeletons)
+    seed = int(hashlib.sha256(f"{job_id}:{topic}:{theme_id}".encode("utf-8")).hexdigest()[:8], 16) % 999999
 
-    # 若步骤在口播中实际出现顺序与列表略有偏差（如先说“愉悦”再说“惊喜”），按真实说话先后校准，确保严格说到哪亮到哪
-    if sum(1 for p in prelim if p["matchedFrame"] is not None) >= 2:
-        def _sort_key(p: dict[str, Any]) -> float:
-            if p["matchedFrame"] is not None:
-                return float(p["matchedFrame"])
-            return float(audio_start + (speech_span * p["origIdx"]) / max(1, step_count))
-        prelim.sort(key=_sort_key)
-
-    steps: list[dict[str, Any]] = []
-    cursor_min = max(6, audio_start - 4)
-    for idx, item in enumerate(prelim):
-        fallback_f = int(round(audio_start + (speech_span * idx) / max(1, step_count)))
-        matched = item["matchedFrame"]
-        if idx == 0:
-            trigger = min(max(6, audio_start - 2), matched if matched is not None else max(8, audio_start))
-        else:
-            raw_f = matched if matched is not None else fallback_f
-            trigger = max(cursor_min + 14, min(duration - 16, raw_f))
-        trigger = _snap_local_to_beat(trigger, scene_start, beat_frames, tolerance=5)
-        if steps and trigger <= steps[-1]["triggerFrame"] + 10:
-            trigger = min(duration - 14, steps[-1]["triggerFrame"] + 16)
-        cursor_min = trigger
-        steps.append({
-            "index": idx,
-            "kind": item["kind"],
-            "label": item["label"],
-            "detail": item["detail"],
-            "triggerFrame": trigger,
-            "highlightEndFrame": duration,
-            "matchedWord": matched is not None,
-        })
-
-    for idx in range(len(steps) - 1):
-        steps[idx]["highlightEndFrame"] = steps[idx + 1]["triggerFrame"]
-
-    return {
-        "sceneId": scene["id"],
-        "sceneIndex": scene_index,
-        "type": stype,
-        "startFrame": scene_start,
-        "durationInFrames": duration,
-        "transition": TRANSITIONS[scene_index % len(TRANSITIONS)],
-        "steps": steps,
-        "callouts": _extract_clause_chips(cues, scene_start, chinese),
-    }
-
-
-def build_director_plan(timeline: dict[str, Any]) -> dict[str, Any]:
-    metadata = timeline["metadata"]
-    fps = int(metadata["fps"])
-    chinese = str(metadata.get("language", "zh-CN")).lower().startswith("zh")
-    scene_text = " ".join(f"{scene.get('title', '')} {scene.get('narration', '')}" for scene in timeline["scenes"])
-    direction = normalize_direction(timeline.get("artDirection"), metadata["title"], scene_text)
-    timeline["artDirection"] = direction
-
-    # 构造真实音乐节拍帧数组（若时间轴没有 BGM 节拍，按默认 110 BPM 生成均匀律动网格）
-    bpm = float(metadata.get("bpm") or 110.0)
-    raw_beats = metadata.get("beatFrames")
-    raw_downbeats = metadata.get("downbeatFrames")
-    total_frames = int(metadata["totalFrames"])
-    if isinstance(raw_beats, list) and raw_beats:
-        beat_frames = [int(f) for f in raw_beats if 0 <= int(f) <= total_frames]
-    else:
-        step_f = max(8.0, (60.0 / max(60.0, bpm)) * fps)
-        beat_frames = [int(round(i * step_f)) for i in range(int(total_frames / step_f) + 1)]
-    if isinstance(raw_downbeats, list) and raw_downbeats:
-        downbeat_frames = [int(f) for f in raw_downbeats if 0 <= int(f) <= total_frames]
-    else:
-        downbeat_frames = beat_frames[::4]
-
-    # 解析最终视觉风格（支持用户自选或 auto 动态匹配）
-    resolved_theme = resolve_visual_style(
-        metadata.get("visualStyle"),
-        template={"sourceReference": {"palette": metadata.get("referencePalette") or []}},
-        domain=str(direction.get("domain", "general")),
-        mood=str(metadata.get("mood") or "focused"),
-        bpm=bpm,
+    # 调用 DeepSeek 生成 GlobalArtBible 与互不重复的分段视觉隐喻/构图/动效规划
+    system_prompt = (
+        "你是顶级电影级科普视频总导演。请根据主题、美学基调与分段台词，输出严格的 JSON 规划：\n"
+        "1. artBible：包含 narrativeTone、colorDirectives、typographyRule、motionRule、motif；\n"
+        "2. segments：数组长度与输入段落严格一致，每项含 id、title、transitionIn（仅限 mask-wipe/zoom-through/light-sweep/cross-slide）、"
+        "assignedVisualConcept、assignedComposition、assignedMotion。\n"
+        "硬性要求：全片每一段的视觉隐喻（assignedVisualConcept）与构图骨架（assignedComposition）必须截然不同、绝不撞车；"
+        "严禁使用简笔画套壳或线性 opacity 淡入淡出。"
+    )
+    user_prompt = json.dumps(
+        {
+            "topic": topic or "知识科普视频",
+            "themeId": theme_id,
+            "themeTokens": {
+                "name": theme_tokens["name"],
+                "narrativeTone": theme_tokens["narrativeTone"],
+                "colorDirectives": theme_tokens["colorDirectives"],
+                "typographyRule": theme_tokens["typographyRule"],
+                "motionRule": theme_tokens["motionRule"],
+            },
+            "segments": [
+                {
+                    "id": s["id"],
+                    "durationSeconds": round(s["durationInFrames"] / fps, 2),
+                    "texts": [sh["text"] for sh in s["shots"]],
+                }
+                for s in segment_skeletons
+            ],
+        },
+        ensure_ascii=False,
+        indent=2,
     )
 
-    shots: list[dict[str, Any]] = []
-    choreography: list[dict[str, Any]] = []
-    prev_primary_sfx = ""
+    raw_reply = llm_client(system_prompt, user_prompt) if llm_client is not None else call_deepseek_chat(system_prompt, user_prompt, api_key=api_key, temperature=0.75)
+    parsed = _extract_json_block(raw_reply)
 
-    for scene_index, scene in enumerate(timeline["scenes"]):
-        ensure_scene_art(scene, scene_index, direction)
-        scene_end = scene["startFrame"] + scene["durationInFrames"]
-        cues = [cue for cue in timeline.get("subtitles", []) if cue.get("sceneId") == scene["id"]]
-        scene_choreo = build_scene_choreography(scene, scene_index, cues, fps, chinese, beat_frames)
-        choreography.append(scene_choreo)
-
-        groups = group_cues(cues, fps) if cues else [[]]
-        scene_shots: list[dict[str, Any]] = []
-        cursor = scene["startFrame"]
-        prev_arch: str | None = shots[-1]["archetype"] if shots else None
-        for shot_index, group in enumerate(groups):
-            next_group = groups[shot_index + 1] if shot_index + 1 < len(groups) else None
-            end = scene_end if next_group is None else next_group[0]["startFrame"] - 2
-            shot_dur = max(1, end - cursor)
-            text = " ".join(cue_text(cue, chinese) for cue in group).strip()
-            if not text:
-                text = scene["subtitle"] or scene["title"]
-            cleaned_text = clean_display(text)
-            evts = animation_events(
-                scene,
-                shot_index,
-                len(groups),
-                shot_text=cleaned_text,
-                prev_sound=prev_primary_sfx,
-                duration_frames=shot_dur,
-            )
-            art_evt = next((e for e in evts if e["name"] == "art"), None)
-            if art_evt:
-                prev_primary_sfx = str(art_evt.get("sound", ""))
-            global_idx = len(shots) + shot_index
-            is_opening = scene_index == 0 and shot_index == 0
-            is_summary = scene_index == len(timeline["scenes"]) - 1 and shot_index == len(groups) - 1
-            kind = "opening" if is_opening else ("summary" if is_summary else "explain")
-            archetype = select_shot_archetype(
-                cleaned_text,
-                str(scene.get("type") or "hero"),
-                global_idx,
-                prev_arch,
-                is_opening=is_opening,
-                is_summary=is_summary,
-            )
-            prev_arch = archetype
-            transition_in = CINEMA_TRANSITIONS[global_idx % len(CINEMA_TRANSITIONS)]
-            camera_move = choose_camera_move(archetype, global_idx)
-            accent_frames = compute_beat_accent_frames(cursor, shot_dur, downbeat_frames, beat_frames)
-            visual_payload = build_fallback_visual_payload(
-                archetype,
-                cleaned_text,
-                title=str(scene.get("title") or ""),
-                keywords=(scene.get("visual") or {}).get("keywords") if isinstance(scene.get("visual"), dict) else None,
-                scene_type=str(scene.get("type") or "hero"),
-                seed_index=global_idx,
-                chinese=chinese,
-            )
-            scene_shots.append({
-                "id": f"{scene['id']}-shot-{shot_index + 1:02d}",
-                "sceneId": scene["id"],
-                "sceneIndex": scene_index,
-                "shotIndex": shot_index,
-                "shotCount": len(groups),
-                "startFrame": cursor,
-                "durationInFrames": shot_dur,
-                "text": cleaned_text,
-                "events": evts,
-                "kind": kind,
-                "variant": (scene_index + shot_index) % 4,
-                "archetype": archetype,
-                "transitionIn": transition_in,
-                "cameraMove": camera_move,
-                "beatAccentFrames": accent_frames,
-                "visualPayload": visual_payload,
-            })
-            cursor = end
-        shots.extend(scene_shots)
-
-    plan = {
-        "metadata": {
-            "title": metadata["title"],
-            "fps": fps,
-            "totalFrames": metadata["totalFrames"],
-            "shotCount": len(shots),
-            "visualStyle": resolved_theme["resolvedStyle"],
-            "visualStyleName": resolved_theme["themeName"],
-            "customAccent": resolved_theme["customAccent"],
-            "bpm": bpm,
-            "language": metadata.get("language", "zh-CN"),
-            "soundDesign": "节拍与词级动画事件同步音效",
-        },
-        "artDirection": direction,
-        "themeTokens": resolved_theme["themeTokens"],
-        "rhythm": {
-            "bpm": bpm,
-            "beatFrames": beat_frames,
-            "downbeatFrames": downbeat_frames,
-        },
-        "choreography": choreography,
-        "shots": shots,
+    bible_in = parsed.get("artBible") or {}
+    art_bible: dict[str, Any] = {
+        "themeId": theme_id,
+        "narrativeTone": str(bible_in.get("narrativeTone") or theme_tokens["narrativeTone"]).strip(),
+        "colorDirectives": str(bible_in.get("colorDirectives") or theme_tokens["colorDirectives"]).strip(),
+        "typographyRule": str(bible_in.get("typographyRule") or theme_tokens["typographyRule"]).strip(),
+        "motionRule": str(bible_in.get("motionRule") or theme_tokens["motionRule"]).strip(),
+        "seed": seed,
+        "motif": str(bible_in.get("motif") or topic[:24] or theme_tokens["name"]).strip(),
     }
-    enforce_aesthetic_plan(plan)
-    return plan
 
-
-def verify_director_plan(plan: dict[str, Any], timeline: dict[str, Any], min_shot: float = 2.8) -> list[str]:
-    failures: list[str] = []
-    fps = plan["metadata"]["fps"]
-    cursor = 0
-    durations = []
-    for shot in plan["shots"]:
-        if shot["startFrame"] != cursor:
-            failures.append(f"镜头不连续：{shot['id']}")
-        cursor = shot["startFrame"] + shot["durationInFrames"]
-        duration = shot["durationInFrames"] / fps
-        durations.append(duration)
-        if duration < min_shot:
-            failures.append(f"镜头短于 {min_shot}s：{shot['id']} ({duration:.2f}s)")
-        if shot["text"] and shot["text"][-1] in PUNCTUATION:
-            failures.append(f"屏幕文案行尾有标点：{shot['id']}")
-        for event in shot.get("events", []):
-            if not 0 <= event["frame"] < shot["durationInFrames"]:
-                failures.append(f"动画音效事件越界：{shot['id']} / {event['name']}")
-    if cursor != timeline["metadata"]["totalFrames"]:
-        failures.append("导演镜头没有覆盖完整时间轴")
-    if not plan["shots"]:
-        failures.append("没有导演镜头")
-    else:
-        print(
-            f"导演审计：{len(durations)} 镜，平均 {statistics.mean(durations):.2f}s，"
-            f"最短 {min(durations):.2f}s，最长 {max(durations):.2f}s"
+    ai_seg_map = {str(item.get("id")): item for item in (parsed.get("segments") or []) if isinstance(item, dict)}
+    final_segments: list[dict[str, Any]] = []
+    for idx, skel in enumerate(segment_skeletons):
+        ai_seg = ai_seg_map.get(skel["id"]) or {}
+        trans = str(ai_seg.get("transitionIn") or TRANSITION_TYPES[idx % len(TRANSITION_TYPES)]).strip().lower().replace("_", "-")
+        if trans not in TRANSITION_TYPES:
+            trans = TRANSITION_TYPES[idx % len(TRANSITION_TYPES)]
+        final_segments.append(
+            {
+                **skel,
+                "title": str(ai_seg.get("title") or f"第 {idx + 1} 幕").strip(),
+                "transitionIn": trans,
+                "assignedVisualConcept": str(ai_seg.get("assignedVisualConcept") or "").strip(),
+                "assignedComposition": str(ai_seg.get("assignedComposition") or "").strip(),
+                "assignedMotion": str(ai_seg.get("assignedMotion") or "物理弹簧入场与矢量路径生长").strip(),
+            }
         )
-    return failures
 
+    plan: dict[str, Any] = {
+        "metadata": {
+            "fps": fps,
+            "width": width,
+            "height": height,
+            "totalFrames": total_frames,
+            "visualStyle": theme_id,
+            "jobId": job_id,
+            "language": str(meta_in.get("language") or "zh-CN"),
+            "hasAudio": bool(meta_in.get("hasAudio", False)),
+            "audioFile": str(meta_in.get("audioFile") or "voiceover.wav"),
+            "hasBgm": bool(meta_in.get("hasBgm", False)),
+            "bgmFile": str(meta_in.get("bgmFile") or "bgm.wav"),
+            "bgmVolume": float(meta_in.get("bgmVolume", 0.24)),
+            "hasAnimationSfx": bool(meta_in.get("hasAnimationSfx", False)),
+            "animationSfxFile": str(meta_in.get("animationSfxFile") or "animation_sfx.wav"),
+            "animationSfxVolume": float(meta_in.get("animationSfxVolume", 0.72)),
+            "hasSoundscape": bool(meta_in.get("hasSoundscape", False)),
+            "soundscapeFile": str(meta_in.get("soundscapeFile") or "soundscape.wav"),
+            "soundscapeVolume": float(meta_in.get("soundscapeVolume", 0.35)),
+            "hasTransitionSfx": bool(meta_in.get("hasTransitionSfx", False)),
+            "transitionSfxFile": str(meta_in.get("transitionSfxFile") or "transition.wav"),
+        },
+        "artBible": art_bible,
+        "segments": final_segments,
+    }
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("timeline", type=Path)
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--min-shot", type=float, default=2.8)
-    args = parser.parse_args()
-    timeline = json.loads(args.timeline.read_text(encoding="utf-8"))
-    plan = build_director_plan(timeline)
-    failures = verify_director_plan(plan, timeline, args.min_shot)
-    if failures:
-        for failure in failures:
-            print(f"断言失败：{failure}")
-        return 1
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"导演时间轴：{args.output}")
-    return 0
+    ok_unique, collisions = validate_plan_concept_uniqueness(
+        plan,
+        llm_client=llm_client,
+        api_key=api_key,
+        auto_resolve=True,
+    )
+    if not ok_unique:
+        raise ValueError("跨段视觉隐喻/构图互斥校验未通过：" + "；".join(collisions))
 
+    schema_errors = verify_director_plan(plan)
+    if schema_errors:
+        raise ValueError("DirectorPlan 契约校验失败：" + "；".join(schema_errors))
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+    return plan

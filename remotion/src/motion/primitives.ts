@@ -230,3 +230,15 @@ export const slideOffset = (
     extrapolateLeft: 'clamp',
     extrapolateRight: 'clamp',
   });
+
+/**
+ * sanitizeSvgId —— 清洗 React useId() 等字符串，确保 SVG filter/gradient id
+ * 仅含安全字符 [a-zA-Z0-9_-] 且以字母开头，避免 React 18 冒号 `:r0:` 或
+ * React 19 `«»` 在 SVG `url(#...)` 引用中解析失效。
+ */
+export const sanitizeSvgId = (rawId: string, prefix = 'vm-svg'): string => {
+  const safePrefix = (prefix || 'vm-svg').replace(/[^a-zA-Z0-9_-]/g, '') || 'vm-svg';
+  const normalizedPrefix = /^[a-zA-Z]/.test(safePrefix) ? safePrefix : `id-${safePrefix}`;
+  const cleaned = String(rawId ?? '').replace(/[^a-zA-Z0-9_-]/g, '');
+  return cleaned ? `${normalizedPrefix}-${cleaned}` : `${normalizedPrefix}-0`;
+};
