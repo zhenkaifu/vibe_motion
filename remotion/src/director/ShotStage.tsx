@@ -1,6 +1,6 @@
 import React from 'react';
 import {AbsoluteFill, useCurrentFrame, useVideoConfig} from 'remotion';
-import {getGeneratedSegment} from './generated';
+import {GENERATED_SEGMENTS, getGeneratedSegment} from './generated';
 import type {DirectorSegment, GlobalArtBible} from './types';
 import type {VisualTheme} from './themes';
 
@@ -22,9 +22,11 @@ export const ShotStage: React.FC<ShotStageProps> = ({segment, artBible, theme}) 
 
   const SegmentComponent = getGeneratedSegment(segment.id);
   if (!SegmentComponent) {
+    const registered = Object.keys(GENERATED_SEGMENTS);
     throw new Error(
       `[VibeMotion] Missing generated segment component for segment.id="${segment.id}". ` +
-        `Please run segmented code generation before rendering.`
+        `Registered segments: [${registered.join(', ') || 'none'}]. ` +
+        `Please run segmented code generation before rendering.`,
     );
   }
 

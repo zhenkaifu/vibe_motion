@@ -1,6 +1,6 @@
 import React from 'react';
 import {AbsoluteFill, Audio, Sequence, staticFile, useCurrentFrame} from 'remotion';
-import type {DirectorPlan} from './director/types';
+import type {DirectorPlan, DirectorSegment} from './director/types';
 import {DirectedSubtitles} from './director/DirectedSubtitles';
 import {ShotStage} from './director/ShotStage';
 import {getThemeTokens, type VisualTheme} from './director/themes';
@@ -10,6 +10,10 @@ import {SegmentTransition} from './motion/Transitions';
 export type DirectedVideoProps = {
   plan: DirectorPlan;
 };
+
+/** 段间转场时长（帧）：进场 14 帧、退场 10 帧，首段只做进场、末段只做退场。 */
+const TRANSITION_IN_FRAMES = 14;
+const TRANSITION_OUT_FRAMES = 10;
 
 const GlobalProgress: React.FC<{totalFrames: number; theme: VisualTheme}> = ({
   totalFrames,
@@ -42,6 +46,19 @@ const GlobalProgress: React.FC<{totalFrames: number; theme: VisualTheme}> = ({
 };
 
 /**
+ * 人声闪避：当前帧是否落在任一分段镜头的说话区间内（前后各留 4 帧缓冲）。
+ * 纯函数，逐帧确定，保证 SSR 与浏览器端音量曲线一致。
+ */
+const isSpeakingAtFrame = (segments: DirectorSegment[], frame: number): boolean =>
+  segments.some((seg) =>
+    (seg.shots || []).some((shot) => {
+      const start = seg.startFrame + (shot.startOffsetFrame || 0);
+      const end = start + Math.max(1, shot.durationInFrames || 1);
+      return frame >= start - 4 && frame <= end + 4;
+    }),
+  );
+
+/**
  * VibeMotion Studio 顶层分段原创视频编排器（DirectedVideo）。
  *
  * 按 plan.segments 精确挂载对应原生分段组件，叠加段间电影级转场、
@@ -54,6 +71,10 @@ export const DirectedVideo: React.FC<DirectedVideoProps> = ({plan}) => {
     metadata.customAccent,
   );
   const bgmVolume = metadata.bgmVolume ?? 0.24;
+  const orderedSegments = React.useMemo(
+    () => [...(segments || [])].sort((a, b) => a.startFrame - b.startFrame),
+    [segments],
+  );
 
   return (
     <AbsoluteFill style={{background: theme.bg, color: theme.text, overflow: 'hidden'}}>
@@ -98,41 +119,36 @@ export const DirectedVideo: React.FC<DirectedVideoProps> = ({plan}) => {
         <Audio
           src={staticFile(metadata.bgmFile)}
           loop={true}
-          volume={(frame) => {
-            const speaking = segments.some((seg) =>
-              (seg.shots || []).some((shot) => {
-                const s = seg.startFrame + shot.startOffsetFrame;
-                const e = s + shot.durationInFrames;
-                return frame >= s - 4 && frame <= e + 4;
-              }),
-            );
-            return bgmVolume * (speaking ? 0.45 : 1);
-          }}
+          volume={(frame) => bgmVolume * (isSpeakingAtFrame(orderedSegments, frame) ? 0.45 : 1)}
         />
       ) : null}
 
-      {segments.map((segment, idx) => (
-        <Sequence
-          key={segment.id}
-          from={segment.startFrame}
-          durationInFrames={segment.durationInFrames}
-        >
-          <SegmentTransition
-            transitionIn={segment.transitionIn}
-            inFrames={idx === 0 ? 12 : 14}
-            outFrames={0}
-            accent={theme.accent}
+      {orderedSegments.map((segment, idx) => {
+        const isFirst = idx === 0;
+        const isLast = idx === orderedSegments.length - 1;
+        return (
+          <Sequence
+            key={segment.id}
+            from={segment.startFrame}
+            durationInFrames={Math.max(1, segment.durationInFrames)}
           >
-            <ShotStage segment={segment} artBible={artBible} theme={theme} />
-          </SegmentTransition>
-          {metadata.hasTransitionSfx && metadata.transitionSfxFile && idx > 0 ? (
-            <Audio src={staticFile(metadata.transitionSfxFile)} volume={0.12} />
-          ) : null}
-        </Sequence>
-      ))}
+            <SegmentTransition
+              transitionIn={segment.transitionIn}
+              inFrames={isFirst ? 12 : TRANSITION_IN_FRAMES}
+              outFrames={isLast ? 0 : TRANSITION_OUT_FRAMES}
+              accent={theme.accent}
+            >
+              <ShotStage segment={segment} artBible={artBible} theme={theme} />
+            </SegmentTransition>
+            {metadata.hasTransitionSfx && metadata.transitionSfxFile && !isFirst ? (
+              <Audio src={staticFile(metadata.transitionSfxFile)} volume={0.12} />
+            ) : null}
+          </Sequence>
+        );
+      })}
 
       <DirectedSubtitles
-        segments={segments}
+        segments={orderedSegments}
         language={metadata.language ?? 'zh-CN'}
         theme={theme}
       />
