@@ -24,9 +24,12 @@ export const ShotStage: React.FC<ShotStageProps> = ({segment, artBible, theme}) 
   if (!SegmentComponent) {
     const registered = Object.keys(GENERATED_SEGMENTS);
     throw new Error(
-      `[VibeMotion] Missing generated segment component for segment.id="${segment.id}". ` +
+      `[VibeMotion] Missing generated segment component for segment.id="${segment.id}" ` +
+        `(segment #${segment.index}, startFrame=${segment.startFrame}, ` +
+        `durationInFrames=${segment.durationInFrames}). ` +
         `Registered segments: [${registered.join(', ') || 'none'}]. ` +
-        `Please run segmented code generation before rendering.`,
+        `Fix: run segmented code generation for this segment before rendering — ` +
+        `no fallback template or blank frame will be rendered.`,
     );
   }
 

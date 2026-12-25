@@ -76,6 +76,15 @@ export const DirectedVideo: React.FC<DirectedVideoProps> = ({plan}) => {
     [segments],
   );
 
+  // 零素材硬红线：分段计划为空时直接报错，绝不渲染空白画面或预制兜底动画。
+  if (orderedSegments.length === 0) {
+    throw new Error(
+      `[VibeMotion] DirectorPlan for jobId="${metadata.jobId ?? 'unknown'}" contains no segments. ` +
+        `Fix: run segmented planning + code generation before rendering — ` +
+        `no fallback template or blank frame will be rendered.`,
+    );
+  }
+
   return (
     <AbsoluteFill style={{background: theme.bg, color: theme.text, overflow: 'hidden'}}>
       <style>{`
@@ -126,16 +135,21 @@ export const DirectedVideo: React.FC<DirectedVideoProps> = ({plan}) => {
       {orderedSegments.map((segment, idx) => {
         const isFirst = idx === 0;
         const isLast = idx === orderedSegments.length - 1;
+        const durationInFrames = Math.max(1, segment.durationInFrames);
+        // 转场窗口不得吃掉整段：短段按比例收缩，保证主体画面始终有可读停留时间。
+        const maxWindow = Math.floor(durationInFrames / 3);
+        const inFrames = Math.min(isFirst ? 12 : TRANSITION_IN_FRAMES, maxWindow);
+        const outFrames = isLast ? 0 : Math.min(TRANSITION_OUT_FRAMES, maxWindow);
         return (
           <Sequence
             key={segment.id}
             from={segment.startFrame}
-            durationInFrames={Math.max(1, segment.durationInFrames)}
+            durationInFrames={durationInFrames}
           >
             <SegmentTransition
               transitionIn={segment.transitionIn}
-              inFrames={isFirst ? 12 : TRANSITION_IN_FRAMES}
-              outFrames={isLast ? 0 : TRANSITION_OUT_FRAMES}
+              inFrames={inFrames}
+              outFrames={outFrames}
               accent={theme.accent}
             >
               <ShotStage segment={segment} artBible={artBible} theme={theme} />
