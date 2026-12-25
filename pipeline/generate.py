@@ -17,10 +17,18 @@ import time
 import wave
 from typing import Any
 
+#: 本文件既可作为脚本运行（``python pipeline/generate.py``），也可被测试按文件路径用
+#: ``importlib`` 直接加载（此时没有父包，脚本目录也不在 ``sys.path`` 上）。
+#: 这里显式把脚本所在目录挂进 ``sys.path``，让两种加载方式都能解析同目录兄弟模块。
+_PIPELINE_DIR = str(Path(__file__).resolve().parent)
+if _PIPELINE_DIR not in sys.path:
+    sys.path.append(_PIPELINE_DIR)
+
 try:
     from .art_direction import ensure_storyboard_art
 except ImportError:
     from art_direction import ensure_storyboard_art
+
 
 ROOT = Path(__file__).resolve().parents[1]
 REMOTION_DIR = ROOT / "remotion"
