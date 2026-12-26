@@ -58,6 +58,9 @@ class VibeMotionRouter:
         # 显式确认旧 Project IP / 声音克隆路由已彻底下线（404）
         if path.startswith("/api/ip-profiles") or path.startswith("/api/projects") or path.startswith("/api/voice-clone"):
             return 404, {"error": f"接口已下线：{path}"}
+        # 声音克隆相关别名路由同样下线，避免任何克隆入口残留
+        if re.match(r"^/api/(voice|voices|voice-clone|voice_clone|clone-voice)(/|$)", path):
+            return 404, {"error": f"接口已下线：{path}"}
 
         # Health, Safe Config & Themes
         if method == "GET" and path == "/api/health":
@@ -109,6 +112,13 @@ class VibeMotionRouter:
             except Exception as exc:
                 return 500, {"error": f"伴奏分离失败：{exc}"}
 
+        m = re.match(r"^/api/bgm/([^/]+)$", path)
+        if m and method == "GET":
+            entry = get_bgm(m.group(1))
+            if entry is None:
+                return 404, {"error": f"找不到 BGM：{m.group(1)}"}
+            return 200, {"bgm": entry}
+
         # Script Workshop (AI 生成脚本 -> 人类审查与对话修改 -> 确认锁定)
         if method == "GET" and path == "/api/vibemotion/scripts":
             return self.api.handle_list_scripts()
@@ -121,6 +131,8 @@ class VibeMotionRouter:
                 return self.api.handle_get_script(m.group(1))
             if method == "PUT":
                 return self.api.handle_update_script(m.group(1), payload)
+            if method == "DELETE":
+                return self.api.handle_delete_script(m.group(1))
 
         m = re.match(r"^/api/vibemotion/scripts/([^/]+)/chat$", path)
         if m and method == "POST":
@@ -172,6 +184,14 @@ class VibeMotionRouter:
             try:
                 f = self.api.resolve_video_file(m.group(1))
                 return f, "video/mp4"
+            except ValueError:
+                return None, ""
+
+        m = re.match(r"^/api/vibemotion/scripts/([^/]+)/json$", path)
+        if m:
+            try:
+                f = self.api.resolve_script_file(m.group(1))
+                return (f, "application/json; charset=utf-8") if f else (None, "")
             except ValueError:
                 return None, ""
 
@@ -270,6 +290,10 @@ def make_handler(router: VibeMotionRouter) -> type[BaseHTTPRequestHandler]:
                 self._send_json(400, {"error": f"无效的 JSON 请求体：{exc}"})
                 return
             status, data = router.dispatch_json("PUT", self.path, body)
+            self._send_json(status, data)
+
+        def do_DELETE(self) -> None:
+            status, data = router.dispatch_json("DELETE", self.path, {})
             self._send_json(status, data)
 
         def log_message(self, format: str, *args: Any) -> None:

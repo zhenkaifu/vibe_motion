@@ -97,6 +97,74 @@ class VibeMotionApiTests(unittest.TestCase):
                 self.assertEqual(kimi_data["activeProvider"], "kimi")
                 self.assertNotIn(secret, json.dumps(kimi_data, ensure_ascii=False))
 
+    def test_health_uses_closed_env_whitelist_and_never_leaks_base_url(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            api = VibeMotionApiHandler(job_store=JobStore(Path(tmp) / "jobs"), script_store=ScriptSessionStore(Path(tmp) / "scripts"))
+            with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-closed-whitelist-secret-1"}, clear=False):
+                # 非白名单键必须被拒绝读取，避免任意环境变量探测
+                self.assertEqual(api._read_env("PATH"), "")
+                self.assertEqual(api._read_env("AWS_SECRET_ACCESS_KEY"), "")
+                self.assertEqual(api._read_env("DEEPSEEK_API_KEY"), "sk-closed-whitelist-secret-1")
+
+                status, data = api.handle_health()
+                self.assertEqual(status, 200)
+                self.assertEqual(
+                    set(data.keys()),
+                    {"ok", "service", "deepseekConfigured", "activeProvider", "activeProviderName"},
+                )
+                raw = json.dumps(data, ensure_ascii=False)
+                for banned in ("sk-closed-whitelist-secret-1", "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", ".env", str(api.env_file)):
+                    self.assertNotIn(banned, raw)
+
+    def test_script_session_delete_and_json_resolution_are_sandboxed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            api = VibeMotionApiHandler(job_store=JobStore(tp / "jobs"), script_store=ScriptSessionStore(tp / "scripts"))
+            store = api.script_store
+            store.save({"sessionId": "sess_abc123", "topic": "熵增", "updatedAt": 1})
+
+            resolved = api.resolve_script_file("sess_abc123")
+            self.assertIsNotNone(resolved)
+            self.assertEqual(resolved.name, "sess_abc123.json")
+            with self.assertRaises(ValueError):
+                api.resolve_script_file("../escape")
+
+            st_bad, _ = api.handle_delete_script("../escape")
+            self.assertEqual(st_bad, 400)
+            st_missing, _ = api.handle_delete_script("sess_not_exist")
+            self.assertEqual(st_missing, 404)
+            st_ok, data_ok = api.handle_delete_script("sess_abc123")
+            self.assertEqual(st_ok, 200)
+            self.assertTrue(data_ok["ok"])
+            self.assertIsNone(api.resolve_script_file("sess_abc123"))
+
+    def test_corrupted_job_state_returns_500_on_read_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            store = JobStore(tp / "jobs")
+            api = VibeMotionApiHandler(job_store=store, script_store=ScriptSessionStore(tp / "scripts"))
+            bad = store.base_dir / "job_broken"
+            bad.mkdir(parents=True)
+            (bad / "job.json").write_text("{broken json", encoding="utf-8")
+
+            for call in (
+                lambda: api.handle_get_job("job_broken"),
+                lambda: api.handle_get_stills("job_broken"),
+                lambda: api.handle_render("job_broken", {}),
+                lambda: api.handle_generate({"jobId": "job_broken"}),
+            ):
+                status, data = call()
+                self.assertEqual(status, 500)
+                self.assertIn("读取任务状态失败", data["error"])
+
+            # 状态文件合法但缺少 plan 时，渲染接口给出语义化 500 而非 KeyError 崩溃
+            good = store.base_dir / "job_noplan"
+            good.mkdir(parents=True)
+            (good / "job.json").write_text(json.dumps({"jobId": "job_noplan"}), encoding="utf-8")
+            st, data = api.handle_render("job_noplan", {})
+            self.assertEqual(st, 500)
+            self.assertIn("损坏", data["error"])
+
     def test_missing_dir_returns_empty_list_and_corrupted_file_returns_500(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             jobs_dir = Path(tmp) / "jobs"

@@ -41,10 +41,49 @@ class WebServerRouterTests(unittest.TestCase):
             ("GET", "/api/projects"),
             ("POST", "/api/projects/analyze"),
             ("POST", "/api/voice-clone/synthesize"),
+            ("GET", "/api/voice-clone"),
+            ("POST", "/api/voice/synthesize"),
+            ("POST", "/api/voices/clone"),
+            ("POST", "/api/clone-voice"),
         ):
             status, data = self.router.dispatch_json(method, path)
             self.assertEqual(status, 404, f"{method} {path} 应返回 404，实际 {status}")
             self.assertIn("下线", data["error"])
+
+    def test_bgm_detail_and_script_delete_routes(self) -> None:
+        st_list, data_list = self.router.dispatch_json("GET", "/api/bgm")
+        self.assertEqual(st_list, 200)
+        bgm_id = data_list["bgms"][0]["id"]
+
+        st_one, data_one = self.router.dispatch_json("GET", f"/api/bgm/{bgm_id}")
+        self.assertEqual(st_one, 200)
+        self.assertEqual(data_one["bgm"]["id"], bgm_id)
+
+        st_missing, _ = self.router.dispatch_json("GET", "/api/bgm/not_exist_bgm_id")
+        self.assertEqual(st_missing, 404)
+
+        # 脚本会话删除路由：非法 ID 400，不存在 404
+        st_bad, _ = self.router.dispatch_json("DELETE", "/api/vibemotion/scripts/bad$id")
+        self.assertEqual(st_bad, 400)
+        st_none, _ = self.router.dispatch_json("DELETE", "/api/vibemotion/scripts/sess_not_exist")
+        self.assertEqual(st_none, 404)
+
+        # 含斜杠的穿越路径不会命中任何路由（404），且不会解析出文件
+        st_trav, _ = self.router.dispatch_json("DELETE", "/api/vibemotion/scripts/..%2Fescape")
+        self.assertEqual(st_trav, 404)
+        self.assertIsNone(self.router.resolve_binary_file("/api/vibemotion/scripts/..%2Fescape/json")[0])
+
+    def test_binary_resolution_blocks_traversal(self) -> None:
+        for path in (
+            "/api/vibemotion/jobs/..%2Fescape/stills/segment_01.png",
+            "/api/vibemotion/jobs/vm_ok/stills/..%2F..%2Fjob.json.png",
+            "/api/vibemotion/jobs/..%2Fescape/video",
+            "/api/vibemotion/scripts/..%2Fescape/json",
+            "/static/../../server.py",
+        ):
+            file_path, mime = self.router.resolve_binary_file(path)
+            self.assertIsNone(file_path, f"{path} 不应解析出任何文件")
+            self.assertEqual(mime, "")
 
     def test_health_themes_bgm_and_jobs_contracts(self) -> None:
         st_h, data_h = self.router.dispatch_json("GET", "/api/health")

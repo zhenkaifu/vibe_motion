@@ -154,7 +154,7 @@ class VibeMotionApiHandler:
         return low in {"", "your_key_here", "your-api-key", "sk-xxx", "sk-placeholder", "changeme", "你的真实密钥"}
 
     def _detect_active_provider(self, base_url: str) -> str:
-        saved = load_dotenv_key("LLM_PROVIDER", env_path=self.env_file).strip().lower()
+        saved = self._read_env("LLM_PROVIDER").strip().lower()
         if saved in self._PROVIDER_PRESET_MAP:
             return saved
         low = (base_url or "").lower()
@@ -204,9 +204,21 @@ class VibeMotionApiHandler:
             else:
                 os.environ[k] = val
 
+    # 封闭白名单：仅允许回读这些环境变量名，其余一律拒绝（防任意 env 探测）
+    _ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
+        {"DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL", "LLM_PROVIDER"}
+    )
+
+    def _read_env(self, env_name: str) -> str:
+        """按封闭白名单读取配置值；非白名单键直接返回空串。"""
+        if env_name not in self._ALLOWED_ENV_KEYS:
+            return ""
+        return load_dotenv_key(env_name, env_path=self.env_file)
+
     def handle_health(self) -> ApiResponse:
-        configured = bool(load_dotenv_key("DEEPSEEK_API_KEY", env_path=self.env_file))
-        base_url = load_dotenv_key("DEEPSEEK_BASE_URL", env_path=self.env_file) or "https://api.deepseek.com"
+        """健康检查：仅回布尔配置状态，绝不泄露明文 Key、环境变量名或 .env 路径。"""
+        configured = bool(self._read_env("DEEPSEEK_API_KEY"))
+        base_url = self._read_env("DEEPSEEK_BASE_URL") or "https://api.deepseek.com"
         active_provider = self._detect_active_provider(base_url)
         preset = self._PROVIDER_PRESET_MAP.get(active_provider) or self.AI_PROVIDER_PRESETS[0]
         return 200, {
@@ -218,9 +230,9 @@ class VibeMotionApiHandler:
         }
 
     def handle_config_status(self) -> ApiResponse:
-        configured = bool(load_dotenv_key("DEEPSEEK_API_KEY", env_path=self.env_file))
-        base_url = load_dotenv_key("DEEPSEEK_BASE_URL", env_path=self.env_file) or "https://api.deepseek.com"
-        model = load_dotenv_key("DEEPSEEK_MODEL", env_path=self.env_file) or "deepseek-chat"
+        configured = bool(self._read_env("DEEPSEEK_API_KEY"))
+        base_url = self._read_env("DEEPSEEK_BASE_URL") or "https://api.deepseek.com"
+        model = self._read_env("DEEPSEEK_MODEL") or "deepseek-chat"
         active_provider = self._detect_active_provider(base_url)
         return 200, {
             "ok": True,
@@ -260,7 +272,7 @@ class VibeMotionApiHandler:
                 "message": "已清除本地密钥配置",
             }
 
-        existing_key = load_dotenv_key("DEEPSEEK_API_KEY", env_path=self.env_file)
+        existing_key = self._read_env("DEEPSEEK_API_KEY")
         if not raw_key and existing_key:
             # 允许在已保存密钥的情况下仅修改模型名或接口地址，无需重复粘贴密钥
             raw_key = existing_key
@@ -339,8 +351,12 @@ class VibeMotionApiHandler:
         base = self.script_store.base_dir
         if not base.exists():
             return 200, {"sessions": []}
+        try:
+            entries = sorted(base.glob("*.json"))
+        except OSError as exc:
+            return 500, {"error": f"脚本会话目录读取失败：{exc}"}
         items: list[dict[str, Any]] = []
-        for p in base.glob("*.json"):
+        for p in entries:
             try:
                 items.append(json.loads(p.read_text(encoding="utf-8")))
             except Exception as exc:
@@ -408,6 +424,26 @@ class VibeMotionApiHandler:
         except ValueError as exc:
             return 400, {"error": str(exc)}
 
+    def handle_delete_script(self, session_id: str) -> ApiResponse:
+        """删除脚本审查会话（严格沙箱，防路径穿越）。"""
+        try:
+            sid = validate_session_id(session_id)
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
+        base = self.script_store.base_dir.resolve()
+        target = (base / f"{sid}.json").resolve()
+        try:
+            target.relative_to(base)
+        except ValueError:
+            return 400, {"error": f"非法的脚本会话 ID：{session_id!r}"}
+        if not target.is_file():
+            return 404, {"error": f"找不到脚本审查会话：{sid}"}
+        try:
+            target.unlink()
+        except OSError as exc:
+            return 500, {"error": f"删除脚本会话失败：{exc}"}
+        return 200, {"ok": True, "deleted": sid}
+
     def handle_approve_script(self, session_id: str) -> ApiResponse:
         try:
             sid = validate_session_id(session_id)
@@ -460,7 +496,10 @@ class VibeMotionApiHandler:
         except ValueError as exc:
             return 400, {"error": str(exc)}
 
-        job = self.job_store.get(job_id)
+        try:
+            job = self.job_store.get(job_id)
+        except Exception as exc:
+            return 500, {"error": f"读取任务状态失败：{exc}"}
         if job is None:
             return 404, {"error": f"找不到任务：{job_id}"}
 
@@ -527,8 +566,12 @@ class VibeMotionApiHandler:
         base = self.job_store.base_dir
         if not base.exists():
             return 200, {"jobs": []}
+        try:
+            subs = sorted(base.iterdir())
+        except OSError as exc:
+            return 500, {"error": f"任务目录读取失败：{exc}"}
         jobs: list[dict[str, Any]] = []
-        for sub in base.iterdir():
+        for sub in subs:
             if not sub.is_dir():
                 continue
             jf = sub / "job.json"
@@ -558,7 +601,10 @@ class VibeMotionApiHandler:
             jid = validate_safe_id(job_id, "job_id")
         except ValueError as exc:
             return 400, {"error": str(exc)}
-        job = self.job_store.get(jid)
+        try:
+            job = self.job_store.get(jid)
+        except Exception as exc:
+            return 500, {"error": f"读取任务状态失败：{exc}"}
         if job is None:
             return 404, {"error": f"找不到任务：{jid}"}
         return 200, {"jobId": jid, "stills": job.get("stills") or []}
@@ -566,7 +612,7 @@ class VibeMotionApiHandler:
     def resolve_still_file(self, job_id: str, segment_id: str) -> Path | None:
         jid = validate_safe_id(job_id, "job_id")
         sid = validate_safe_id(segment_id, "segment_id")
-        stills_root = self.job_store.stills_dir(jid)
+        stills_root = self.job_store.stills_dir(jid).resolve()
         target = (stills_root / f"{sid}.png").resolve()
         target.relative_to(stills_root)
         return target if target.is_file() else None
@@ -604,9 +650,14 @@ class VibeMotionApiHandler:
             jid = validate_safe_id(job_id, "job_id")
         except ValueError as exc:
             return 400, {"error": str(exc)}
-        job = self.job_store.get(jid)
+        try:
+            job = self.job_store.get(jid)
+        except Exception as exc:
+            return 500, {"error": f"读取任务状态失败：{exc}"}
         if job is None:
             return 404, {"error": f"找不到任务：{jid}"}
+        if not isinstance(job.get("plan"), dict):
+            return 500, {"error": f"任务状态文件损坏：{jid}/job.json 缺少分段规划 plan"}
         try:
             out_mp4 = (self.out_dir / f"{jid}.mp4").resolve()
             info = render_job_video(
@@ -628,4 +679,12 @@ class VibeMotionApiHandler:
         out_root = self.out_dir.resolve()
         target = (out_root / f"{jid}.mp4").resolve()
         target.relative_to(out_root)
+        return target if target.is_file() else None
+
+    def resolve_script_file(self, session_id: str) -> Path | None:
+        """脚本会话 JSON 只读下载（严格沙箱，防路径穿越）。"""
+        sid = validate_session_id(session_id)
+        base = self.script_store.base_dir.resolve()
+        target = (base / f"{sid}.json").resolve()
+        target.relative_to(base)
         return target if target.is_file() else None
